@@ -2404,7 +2404,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v67 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v68 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2676,7 +2676,7 @@ static void installHooks(void) {
                     if (!ds) {
                         @try { ds = [vc valueForKey:@"dataSource"]; } @catch (NSException *e) {}
                     }
-                    if (ds) {
+                    if (looksLikeIndustryDS(ds)) {
                         // v56：全量 dump 降到 20s 一次，免得 4s 采样的日志把 App 拖死
                         static int rlmTick = 0;
                         if (rlmTick++ % 5 == 0) {
@@ -2748,9 +2748,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v67 周期按 ID 识别 + /cmd 固定返回当日实时");
+    wlog(LOG_MET, @"v68 周期按 ID 识别 + 数据源校验（只认 124 个 801xxx.SI）");
 
-    wlog(LOG_MET, @"v67 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v68 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
