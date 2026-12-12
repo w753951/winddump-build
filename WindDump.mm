@@ -315,6 +315,53 @@ static IMP o14 = NULL; static void h14(id s, SEL c) {
     if (o14) ((void (*)(id, SEL))o14)(s, c);
 }
 
+/* ---------------- v11：全面覆盖曲线可能路径 ---------------- */
+
+static IMP o15=NULL,o16=NULL,o17=NULL,o18=NULL,o19=NULL,o20=NULL,o21=NULL,o22=NULL;
+
+// CapitalFlowWidgetView 的四个无参入口
+static void h15(id s, SEL c) { @try{wlog(LOG_CURVE,@"[CFW] requestDataFromServer");}@catch(NSException*e){} if(o15)((void(*)(id,SEL))o15)(s,c); }
+static void h16(id s, SEL c) { @try{wlog(LOG_CURVE,@"[CFW] setModelData");}@catch(NSException*e){} if(o16)((void(*)(id,SEL))o16)(s,c); }
+static void h17(id s, SEL c) { @try{wlog(LOG_CURVE,@"[CFW] reloadData");}@catch(NSException*e){} if(o17)((void(*)(id,SEL))o17)(s,c); }
+
+// requestCodeList:  [v24@0:8q16]
+static void h22(id s, SEL c, long long a1) {
+    @try{wlog(LOG_CURVE,@"[CFW] requestCodeList: %lld", a1);}@catch(NSException*e){}
+    if(o22)((void(*)(id,SEL,long long))o22)(s,c,a1);
+}
+
+// MoneyFlowView setLineChart:
+static void h18(id s, SEL c, id chart) {
+    @try{wlog(LOG_CURVE,@"\n[MFV] setLineChart:\n%@", dumpObjectFull(chart));}@catch(NSException*e){}
+    if(o18)((void(*)(id,SEL,id))o18)(s,c,chart);
+}
+
+// WKWebView evaluateJavaScript:completionHandler:
+static void h19(id s, SEL c, id js, id handler) {
+    @try{
+        NSString *t = [js isKindOfClass:[NSString class]] ? (NSString*)js : [js description];
+        wlog(LOG_CURVE,@"\n[WK] JS(%lu字): %@", (unsigned long)t.length,
+             t.length>3000?[t substringToIndex:3000]:t);
+    }@catch(NSException*e){}
+    if(o19)((void(*)(id,SEL,id,id))o19)(s,c,js,handler);
+}
+
+// UIWebView stringByEvaluatingJavaScriptFromString:
+static id h20(id s, SEL c, id js) {
+    @try{
+        NSString *t = [js isKindOfClass:[NSString class]] ? (NSString*)js : [js description];
+        wlog(LOG_CURVE,@"\n[UIW] JS(%lu字): %@", (unsigned long)t.length,
+             t.length>3000?[t substringToIndex:3000]:t);
+    }@catch(NSException*e){}
+    return o20 ? ((id(*)(id,SEL,id))o20)(s,c,js) : nil;
+}
+
+// pagejump:webView:
+static id h21(id s, SEL c, id a1, id a2) {
+    @try{wlog(LOG_CURVE,@"[CFW] pagejump: %@ webView:%@", a1, a2);}@catch(NSException*e){}
+    return o21 ? ((id(*)(id,SEL,id,id))o21)(s,c,a1,a2) : nil;
+}
+
 /* ---------------- 本机 IP ---------------- */
 
 static NSString *localIP(void) {
@@ -603,6 +650,25 @@ static void installHooks(void) {
         wlog(LOG_MET, @"曲线 hook: handleSpeedReceiveData=%@ requestDataFromServer=%@",
              o13 ? @"ok" : @"fail", o14 ? @"ok" : @"fail");
     }
+
+    // v11：全面覆盖曲线路径
+    Class cfw = objc_getClass("CapitalFlowWidgetView");
+    if (cfw) {
+        o15 = swz(cfw, "requestDataFromServer", (IMP)h15);
+        o16 = swz(cfw, "setModelData", (IMP)h16);
+        o17 = swz(cfw, "reloadData", (IMP)h17);
+        o22 = swz(cfw, "requestCodeList:", (IMP)h22);
+        o21 = swz(cfw, "pagejump:webView:", (IMP)h21);
+    }
+    if (mfv) o18 = swz(mfv, "setLineChart:", (IMP)h18);
+
+    Class wkv = objc_getClass("WKWebView");
+    if (wkv) o19 = swz(wkv, "evaluateJavaScript:completionHandler:", (IMP)h19);
+    Class uiv = objc_getClass("UIWebView");
+    if (uiv) o20 = swz(uiv, "stringByEvaluatingJavaScriptFromString:", (IMP)h20);
+
+    wlog(LOG_MET, @"v11 曲线覆盖: cfw=%d mfv=%d wkv=%d uiv=%d",
+         o15!=NULL, o18!=NULL, o19!=NULL, o20!=NULL);
 
     // 起 HTTP 线程
     pthread_t th;
