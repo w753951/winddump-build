@@ -569,38 +569,35 @@ static NSArray *rebuildTable(id rankView) {
 
     if (lefts.count == 0 && rights.count == 0) return @[];
 
-    NSComparator byY = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+    // 正确做法：全部 label 按 y 分组（同一行 y 相同），组内按 x 排序
+    NSMutableArray *all = [NSMutableArray arrayWithArray:lefts];
+    [all addObjectsFromArray:rights];
+    [all sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"y"] compare:b[@"y"]];
-    };
-    [lefts sortUsingComparator:byY];
-    [rights sortUsingComparator:byY];
+    }];
 
-    // 左列：先剔除表头「行业名称」，再每 2 个 label 一组（名称 + 代码）
-    NSMutableArray *leftsClean = [NSMutableArray array];
-    for (NSDictionary *d in lefts) {
-        NSString *t = d[@"t"];
-        if ([t isEqualToString:@"行业名称"]) continue;
-        [leftsClean addObject:d];
+    NSMutableArray *grouped = [NSMutableArray array];
+    NSMutableArray *curGroup = nil;
+    double curY = -1e9;
+    for (NSDictionary *d in all) {
+        double y = [d[@"y"] doubleValue];
+        if (fabs(y - curY) > 2.0) {
+            if (curGroup) [grouped addObject:curGroup];
+            curGroup = [NSMutableArray array];
+            curY = y;
+        }
+        [curGroup addObject:d];
     }
-    NSMutableArray *leftRows = [NSMutableArray array];
-    for (NSUInteger i = 0; i + 1 < leftsClean.count; i += 2) {
-        [leftRows addObject:@[leftsClean[i][@"t"], leftsClean[i + 1][@"t"]]];
-    }
-    // 右列：每 5 个 label 一组（净流入额/率/天数/涨幅/成交额）
-    NSMutableArray *rightRows = [NSMutableArray array];
-    for (NSUInteger i = 0; i + 4 < rights.count; i += 5) {
-        [rightRows addObject:@[rights[i][@"t"], rights[i + 1][@"t"], rights[i + 2][@"t"],
-                              rights[i + 3][@"t"], rights[i + 4][@"t"]]];
-    }
+    if (curGroup) [grouped addObject:curGroup];
 
-    // 左右按索引配对
     NSMutableArray *out = [NSMutableArray array];
-    NSUInteger n = MAX(leftRows.count, rightRows.count);
-    for (NSUInteger i = 0; i < n; i++) {
-        NSMutableArray *row = [NSMutableArray array];
-        if (i < leftRows.count)  [row addObjectsFromArray:leftRows[i]];
-        if (i < rightRows.count) [row addObjectsFromArray:rightRows[i]];
-        [out addObject:row];
+    for (NSArray *g in grouped) {
+        NSArray *sorted = [g sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"x"] compare:b[@"x"]];
+        }];
+        NSMutableArray *texts = [NSMutableArray array];
+        for (NSDictionary *d in sorted) [texts addObject:d[@"t"]];
+        [out addObject:texts];
     }
     return out;
 }
