@@ -1,7 +1,20 @@
-// WindDump.mm v3 —— 万得 App 进程内接口探针
+// WindDump.mm v4 —— 万得 App 进程内接口探针
 // 目标：com.wind.info.iphone (IPhoneWindInfo)
 //
-// v3: 修 ARC 类型转换（纯 C hook 表 + __bridge 读取），无外部依赖
+// v4 关键修正：全部改为「按真实类型编码精确 hook」，彻底删掉盲 hook。
+//   v3 崩溃根因：-[CapitalFlowWidgetView onSpeedUpReceive:responseType:] 的
+//   第二参数是 long long(q)，被当成 id 解引用 → 主线程 SIGSEGV。
+//   同类坑：-[SpeedRequestManage doSpeedUpRequest::] 第二参数是 BOOL(B)。
+//
+// 所有方法签名均来自 methods.log 里的实测 type encoding：
+//   doSpeedUpRequest:                     [v24@0:8@16]
+//   doSpeedUpRequest::                    [v28@0:8@16B24]
+//   doneCloudIndicator:windcodes:obs:     [v40@0:8@16@24@32]
+//   doneCloudPlateRankListIndicator:obs:  [v32@0:8@16@24]
+//   sendRequest:                          [I24@0:8@16]
+//   onSeclectTabItem:                     [v24@0:8@16]
+//   onSpeedUpReceive:responseType:        [v32@0:8@16q24]
+//   onSpeedUpConnectReceive:responseType: [v32@0:8@16q24]
 //
 // 输出：/var/mobile/Documents/WindDump/
 
@@ -14,51 +27,13 @@
 
 #define OUT_DIR   @"/var/mobile/Documents/WindDump"
 #define LOG_REQ   @"req.log"
+#define LOG_RSP   @"rsp.log"
 #define LOG_MET   @"methods.log"
 #define LOG_CMD   @"cmd.log"
-#define LOG_CB    @"callback.log"
 
 static NSMutableArray *gCaptured = nil;
 static id gSkyClient = nil;
 static BOOL gInstalled = NO;
-
-static IMP orig_doSpeedUp = NULL, orig_doSpeedUpData = NULL, orig_resetParam = NULL;
-static IMP orig_SendSky = NULL, orig_postMsg = NULL;
-static IMP orig_subscribe2 = NULL, orig_subscribe1 = NULL, orig_unsub = NULL;
-static IMP orig_subMarket = NULL, orig_subRankReq = NULL;
-
-/* ---------------- 纯 C 的 hook 表（避开 ARC 对 IMP/void* 的转换限制） ---------------- */
-
-#define MAX_HOOKS 128
-typedef struct {
-    char cls[64];
-    char sel[96];
-    IMP  imp;
-} HookEntry;
-
-static HookEntry gHooks[MAX_HOOKS];
-static int gHookCount = 0;
-
-static void hookTablePut(const char *cls, const char *sel, IMP imp) {
-    if (gHookCount >= MAX_HOOKS) return;
-    for (int i = 0; i < gHookCount; i++) {
-        if (strcmp(gHooks[i].cls, cls) == 0 && strcmp(gHooks[i].sel, sel) == 0) {
-            gHooks[i].imp = imp;
-            return;
-        }
-    }
-    strncpy(gHooks[gHookCount].cls, cls, sizeof(gHooks[0].cls) - 1);
-    strncpy(gHooks[gHookCount].sel, sel, sizeof(gHooks[0].sel) - 1);
-    gHooks[gHookCount].imp = imp;
-    gHookCount++;
-}
-
-static IMP hookTableGet(const char *cls, const char *sel) {
-    for (int i = 0; i < gHookCount; i++)
-        if (strcmp(gHooks[i].cls, cls) == 0 && strcmp(gHooks[i].sel, sel) == 0)
-            return gHooks[i].imp;
-    return NULL;
-}
 
 /* ---------------- 输出 ---------------- */
 
@@ -68,24 +43,26 @@ static void ensureDir(void) {
 }
 
 static void wlog(NSString *file, NSString *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSString *path = [OUT_DIR stringByAppendingPathComponent:file];
-    NSDateFormatter *df = [[NSDateFormatter alloc] init];
-    df.dateFormat = @"HH:mm:ss.SSS";
-    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], body];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) {
-        [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-        fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    }
-    [fh seekToEndOfFile];
-    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-    [fh closeFile];
+    @try {
+        va_list ap; va_start(ap, fmt);
+        NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+        va_end(ap);
+        NSString *path = [OUT_DIR stringByAppendingPathComponent:file];
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss.SSS";
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], body];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+            fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        }
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    } @catch (NSException *e) {}
 }
 
-/* ---------------- ivar 读取 ---------------- */
+/* ---------------- ivar 读取（严格按类型，绝不解引用非对象） ---------------- */
 
 static NSString *ivarValue(id obj, Ivar iv) {
     const char *t = ivar_getTypeEncoding(iv);
@@ -99,7 +76,7 @@ static NSString *ivarValue(id obj, Ivar iv) {
                 if (!raw) return @"nil";
                 id v = (__bridge id)raw;
                 NSString *d = [v description];
-                if (d.length > 4000) d = [[d substringToIndex:4000] stringByAppendingString:@"…"];
+                if (d.length > 3000) d = [[d substringToIndex:3000] stringByAppendingString:@"…"];
                 return d ? d : @"(空)";
             }
             case 'i': return [NSString stringWithFormat:@"%d", *(int *)(base + off)];
@@ -116,239 +93,127 @@ static NSString *ivarValue(id obj, Ivar iv) {
                 char *s = *(char **)(base + off);
                 return s ? [NSString stringWithUTF8String:s] : @"nil";
             }
-            case '{': case '[': return @"(聚合类型)";
+            case '{': case '[': return @"(聚合)";
             default: return [NSString stringWithFormat:@"(类型%c)", t[0]];
         }
-    } @catch (NSException *e) { return @"(读取异常)"; }
+    } @catch (NSException *e) { return @"(异常)"; }
 }
 
 static NSString *dumpObjectFull(id obj) {
     if (!obj) return @"(nil)";
-    NSMutableString *s = [NSMutableString stringWithFormat:@"<%s %p>\n",
-                          object_getClassName(obj), (__bridge void *)obj];
-    Class c = object_getClass(obj);
-    int depth = 0;
-    while (c && c != [NSObject class] && depth++ < 5) {
-        unsigned int n = 0;
-        Ivar *ivs = class_copyIvarList(c, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            @try {
-                [s appendFormat:@"  %-22s %-14s = %@\n",
-                 ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]), ivarValue(obj, ivs[i])];
-            } @catch (NSException *e) {}
+    @try {
+        NSMutableString *s = [NSMutableString stringWithFormat:@"<%s %p>\n",
+                              object_getClassName(obj), (__bridge void *)obj];
+        Class c = object_getClass(obj);
+        int depth = 0;
+        while (c && c != [NSObject class] && depth++ < 5) {
+            unsigned int n = 0;
+            Ivar *ivs = class_copyIvarList(c, &n);
+            for (unsigned int i = 0; i < n; i++) {
+                @try {
+                    [s appendFormat:@"  %-22s %-14s = %@\n",
+                     ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]), ivarValue(obj, ivs[i])];
+                } @catch (NSException *e) {}
+            }
+            if (ivs) free(ivs);
+            c = class_getSuperclass(c);
         }
-        if (ivs) free(ivs);
-        c = class_getSuperclass(c);
-    }
-    return s;
+        return s;
+    } @catch (NSException *e) { return @"(dump异常)"; }
 }
 
-/* ---------------- 请求 hook ---------------- */
+/* ---------------- hook 实现：全部按实测签名 ---------------- */
 
-static void hook_doSpeedUp(id self, SEL _cmd, id req, id reqType) {
+// -[SpeedRequestManage doSpeedUpRequest:]   [v24@0:8@16]
+static IMP o1 = NULL; static void h1(id s, SEL c, id a1) {
+    @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest: #####\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
+    if (o1) ((void (*)(id, SEL, id))o1)(s, c, a1);
+}
+
+// -[SpeedRequestManage doSpeedUpRequest::]  [v28@0:8@16B24]   第二参数 BOOL
+static IMP o2 = NULL; static void h2(id s, SEL c, id a1, BOOL a2) {
+    @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest:: (flag=%d) #####\n%@", (int)a2, dumpObjectFull(a1)); } @catch (NSException *e) {}
+    if (o2) ((void (*)(id, SEL, id, BOOL))o2)(s, c, a1, a2);
+}
+
+// -[SpeedRequestManage resetSpeedParamForInt:]  int
+static IMP o3 = NULL; static void h3(id s, SEL c, int a1) {
+    @try { wlog(LOG_REQ, @"resetSpeedParamForInt: %d", a1); } @catch (NSException *e) {}
+    if (o3) ((void (*)(id, SEL, int))o3)(s, c, a1);
+}
+
+// -[SpeedRequestManage doneCloudIndicator:windcodes:obs:]  [v40@0:8@16@24@32]
+static IMP o4 = NULL; static void h4(id s, SEL c, id a1, id a2, id a3) {
+    @try { wlog(LOG_RSP, @"\n##### doneCloudIndicator #####\nA1=%@\nA2=%@\nA3=%@",
+                dumpObjectFull(a1), dumpObjectFull(a2), dumpObjectFull(a3)); } @catch (NSException *e) {}
+    if (o4) ((void (*)(id, SEL, id, id, id))o4)(s, c, a1, a2, a3);
+}
+
+// -[SpeedRequestManage doneCloudPlateRankListIndicator:obs:] [v32@0:8@16@24]
+static IMP o5 = NULL; static void h5(id s, SEL c, id a1, id a2) {
+    @try { wlog(LOG_RSP, @"\n##### doneCloudPlateRankListIndicator #####\nA1=%@\nA2=%@",
+                dumpObjectFull(a1), dumpObjectFull(a2)); } @catch (NSException *e) {}
+    if (o5) ((void (*)(id, SEL, id, id))o5)(s, c, a1, a2);
+}
+
+// -[SQSkyClient SendSkyThroughRequest:]
+static IMP o6 = NULL; static void h6(id s, SEL c, id a1) {
+    @try { gSkyClient = s; wlog(LOG_REQ, @"\n===== SendSkyThroughRequest =====\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
+    if (o6) ((void (*)(id, SEL, id))o6)(s, c, a1);
+}
+
+// -[SQSkyClient postSkyThroughMsg_:]
+static IMP o7 = NULL; static void h7(id s, SEL c, id a1) {
+    @try { gSkyClient = s; wlog(LOG_REQ, @"\n===== postSkyThroughMsg =====\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
+    if (o7) ((void (*)(id, SEL, id))o7)(s, c, a1);
+}
+
+// -[MarketSubArgs sendRequest:]           [I24@0:8@16]
+static IMP o8 = NULL; static unsigned int h8(id s, SEL c, id a1) {
     @try {
         if (!gCaptured) gCaptured = [NSMutableArray array];
-        if (req) [gCaptured addObject:req];
-        wlog(LOG_REQ, @"\n##### doSpeedUpRequest #%lu #####\nreqType=%@\n%@",
-             (unsigned long)(gCaptured.count ? gCaptured.count - 1 : 0),
-             reqType ? (id)reqType : (id)@"(nil)", dumpObjectFull(req));
-    } @catch (NSException *e) { wlog(LOG_REQ, @"err %@", e.reason); }
-    if (orig_doSpeedUp) ((void (*)(id, SEL, id, id))orig_doSpeedUp)(self, _cmd, req, reqType);
-}
-
-static void hook_doSpeedUpData(id self, SEL _cmd, id arg) {
-    @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequestWithData #####\n%@", dumpObjectFull(arg)); }
-    @catch (NSException *e) {}
-    if (orig_doSpeedUpData) ((void (*)(id, SEL, id))orig_doSpeedUpData)(self, _cmd, arg);
-}
-
-static void hook_resetParam(id self, SEL _cmd, int v) {
-    @try { wlog(LOG_REQ, @"resetSpeedParamForInt: %d", v); } @catch (NSException *e) {}
-    if (orig_resetParam) ((void (*)(id, SEL, int))orig_resetParam)(self, _cmd, v);
-}
-
-static void hook_SendSky(id self, SEL _cmd, id req) {
-    @try {
-        gSkyClient = self;
-        wlog(LOG_REQ, @"\n===== SendSkyThroughRequest =====\n%@", dumpObjectFull(req));
-    } @catch (NSException *e) {}
-    if (orig_SendSky) ((void (*)(id, SEL, id))orig_SendSky)(self, _cmd, req);
-}
-
-static void hook_postMsg(id self, SEL _cmd, id msg) {
-    @try {
-        gSkyClient = self;
-        wlog(LOG_REQ, @"\n===== postSkyThroughMsg =====\n%@", dumpObjectFull(msg));
-    } @catch (NSException *e) {}
-    if (orig_postMsg) ((void (*)(id, SEL, id))orig_postMsg)(self, _cmd, msg);
-}
-
-static void hook_subscribe2(id self, SEL _cmd, id a, id requestor) {
-    @try {
-        gSkyClient = self;
-        wlog(LOG_REQ, @"\n===== subscribe:requestor: =====\narg1: %@\nrequestor: %@",
-             dumpObjectFull(a), dumpObjectFull(requestor));
-    } @catch (NSException *e) {}
-    if (orig_subscribe2) ((void (*)(id, SEL, id, id))orig_subscribe2)(self, _cmd, a, requestor);
-}
-
-static void hook_subscribe1(id self, SEL _cmd, id a) {
-    @try {
-        gSkyClient = self;
-        wlog(LOG_REQ, @"\n===== subscribe_ =====\n%@", dumpObjectFull(a));
-    } @catch (NSException *e) {}
-    if (orig_subscribe1) ((void (*)(id, SEL, id))orig_subscribe1)(self, _cmd, a);
-}
-
-static void hook_unsub(id self, SEL _cmd, id a) {
-    if (orig_unsub) ((void (*)(id, SEL, id))orig_unsub)(self, _cmd, a);
-}
-
-static unsigned int hook_subMarket(id self, SEL _cmd, id arg) {
-    @try {
-        if (!gCaptured) gCaptured = [NSMutableArray array];
-        [gCaptured addObject:self];
+        [gCaptured addObject:s];
         wlog(LOG_REQ, @"\n########## MarketSubArgs sendRequest: #%lu ##########\n%@",
-             (unsigned long)(gCaptured.count - 1), dumpObjectFull(self));
+             (unsigned long)(gCaptured.count - 1), dumpObjectFull(s));
     } @catch (NSException *e) {}
-    unsigned int r = 0;
-    if (orig_subMarket) r = ((unsigned int (*)(id, SEL, id))orig_subMarket)(self, _cmd, arg);
-    return r;
+    return o8 ? ((unsigned int (*)(id, SEL, id))o8)(s, c, a1) : 0;
 }
 
-static unsigned int hook_subRankReq(id self, SEL _cmd, id arg) {
+// -[OC_SPD_PagedRankingListReq sendRequest:]  [I24@0:8@16]
+static IMP o9 = NULL; static unsigned int h9(id s, SEL c, id a1) {
     @try {
         if (!gCaptured) gCaptured = [NSMutableArray array];
-        [gCaptured addObject:self];
+        [gCaptured addObject:s];
         wlog(LOG_REQ, @"\n########## PagedRankingListReq sendRequest: #%lu ##########\n%@",
-             (unsigned long)(gCaptured.count - 1), dumpObjectFull(self));
+             (unsigned long)(gCaptured.count - 1), dumpObjectFull(s));
     } @catch (NSException *e) {}
-    unsigned int r = 0;
-    if (orig_subRankReq) r = ((unsigned int (*)(id, SEL, id))orig_subRankReq)(self, _cmd, arg);
-    return r;
+    return o9 ? ((unsigned int (*)(id, SEL, id))o9)(s, c, a1) : 0;
 }
 
-/* ---------------- 回调自动捕获 ---------------- */
-
-static void genericCallback(id self, SEL _cmd, id a1, id a2, id a3) {
+// -[CapitalFlowWidgetView onSpeedUpReceive:responseType:]  [v32@0:8@16q24]
+static IMP o10 = NULL; static void h10(id s, SEL c, id a1, long long a2) {
     @try {
-        const char *cn = class_getName(object_getClass(self));
-        const char *sn = sel_getName(_cmd);
-        IMP o = hookTableGet(cn, sn);
-        NSString *s1 = a1 ? dumpObjectFull(a1) : @"(nil)";
-        NSString *s2 = a2 ? dumpObjectFull(a2) : @"(nil)";
-        NSString *s3 = a3 ? dumpObjectFull(a3) : @"(nil)";
-        wlog(LOG_CB, @"\n>>> -[%s %s]\n  A1=%@\n  A2=%@\n  A3=%@", cn, sn, s1, s2, s3);
-        if (o) ((void (*)(id, SEL, id, id, id))o)(self, _cmd, a1, a2, a3);
+        wlog(LOG_RSP, @"\n########## onSpeedUpReceive  (responseType=%lld) ##########\n%@",
+             a2, dumpObjectFull(a1));
+        if ([a1 isKindOfClass:[NSData class]]) {
+            [(NSData *)a1 writeToFile:[OUT_DIR stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"rsp_%lld_%d.bin", a2, (int)time(NULL)]] atomically:YES];
+        }
     } @catch (NSException *e) {}
+    if (o10) ((void (*)(id, SEL, id, long long))o10)(s, c, a1, a2);
 }
 
-static BOOL looksLikeCallback(const char *sn) {
-    static const char *keys[] = { "on", "On", "recv", "Recv", "receive", "Receive",
-        "did", "Did", "handle", "Handle", "callback", "Callback", "update", "Update",
-        "changed", "Changed", "notify", "Notify", "response", "Response", "rsp", "Rsp",
-        "arrive", "Arrive", "finish", "Finish", NULL };
-    for (int i = 0; keys[i]; i++)
-        if (strstr(sn, keys[i])) return YES;
-    return NO;
+// -[CapitalFlowWidgetView onSpeedUpConnectReceive:responseType:] [v32@0:8@16q24]
+static IMP o11 = NULL; static void h11(id s, SEL c, id a1, long long a2) {
+    @try { wlog(LOG_RSP, @"\n########## onSpeedUpConnectReceive (responseType=%lld) ##########\n%@",
+                a2, dumpObjectFull(a1)); } @catch (NSException *e) {}
+    if (o11) ((void (*)(id, SEL, id, long long))o11)(s, c, a1, a2);
 }
 
-static void autoHookCallbacks(const char *clsName) {
-    Class c = objc_getClass(clsName);
-    if (!c) return;
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    for (unsigned int i = 0; i < n; i++) {
-        SEL sel = method_getName(ms[i]);
-        const char *sn = sel_getName(sel);
-        const char *te = method_getTypeEncoding(ms[i]);
-        if (!te || te[0] != 'v') continue;
-        if (sn[0] == '.' || strstr(sn, "set")) continue;
-        if (!looksLikeCallback(sn)) continue;
-        if (hookTableGet(clsName, sn)) continue;
-        IMP orig = method_setImplementation(ms[i], (IMP)genericCallback);
-        hookTablePut(clsName, sn, orig);
-        wlog(LOG_MET, @"  回调 hook: -[%s %s]", clsName, sn);
-    }
-    if (ms) free(ms);
-}
-
-/* ---------------- 类方法 dump ---------------- */
-
-static void dumpClassMethodsAll(const char *name) {
-    Class cls = objc_getClass(name);
-    if (!cls) { wlog(LOG_MET, @"===== %s : 未找到 =====", name); return; }
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(cls, &n);
-    NSMutableString *s = [NSMutableString stringWithFormat:@"\n===== %s  (%u 方法) =====\n", name, n];
-    for (unsigned int i = 0; i < n; i++)
-        [s appendFormat:@"- %s  [%s]\n", sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i])];
-    if (ms) free(ms);
-    unsigned int ivn = 0;
-    Ivar *ivs = class_copyIvarList(cls, &ivn);
-    if (ivn && ivs) {
-        [s appendString:@"-- ivars --\n"];
-        for (unsigned int i = 0; i < ivn; i++)
-            [s appendFormat:@"   %s : %s\n", ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i])];
-        free(ivs);
-    }
-    wlog(LOG_MET, @"%@", s);
-}
-
-/* ---------------- 命令 ---------------- */
-
-static void handleCommandLine(NSString *line) {
-    NSArray *parts = [line componentsSeparatedByString:@" "];
-    if (parts.count == 0) return;
-    NSString *cmd = parts[0];
-
-    if ([cmd isEqualToString:@"clean"]) { [gCaptured removeAllObjects]; wlog(LOG_CMD, @"已清空"); return; }
-    if ([cmd isEqualToString:@"list"]) {
-        for (NSUInteger i = 0; i < gCaptured.count; i++)
-            wlog(LOG_CMD, @"#%lu %s", (unsigned long)i, object_getClassName(gCaptured[i]));
-        return;
-    }
-    if (parts.count < 2) return;
-    NSInteger idx = [parts[1] integerValue];
-    if (idx < 0 || (NSUInteger)idx >= gCaptured.count) {
-        wlog(LOG_CMD, @"越界 %ld / %lu", (long)idx, (unsigned long)gCaptured.count);
-        return;
-    }
-    id req = gCaptured[idx];
-
-    if ([cmd isEqualToString:@"dump"]) { wlog(LOG_CMD, @"#%ld\n%@", (long)idx, dumpObjectFull(req)); return; }
-
-    if ([cmd isEqualToString:@"patch"] || [cmd isEqualToString:@"resend"]) {
-        for (NSUInteger i = 2; i < parts.count; i++) {
-            NSArray *kv = [parts[i] componentsSeparatedByString:@"="];
-            if (kv.count != 2) continue;
-            @try {
-                [req setValue:kv[1] forKey:kv[0]];
-                wlog(LOG_CMD, @"patch %@ = %@", kv[0], kv[1]);
-            } @catch (NSException *e) { wlog(LOG_CMD, @"patch 失败 %@: %@", kv[0], e.reason); }
-        }
-        SEL sendSel = sel_registerName("sendRequest:");
-        if ([req respondsToSelector:sendSel]) {
-            @try {
-                ((unsigned int (*)(id, SEL, id))method_getImplementation(
-                    class_getInstanceMethod(object_getClass(req), sendSel)))(req, sendSel, nil);
-                wlog(LOG_CMD, @"已重发 #%ld", (long)idx);
-            } @catch (NSException *e) { wlog(LOG_CMD, @"重发异常 %@", e.reason); }
-        }
-    }
-}
-
-static void pollCommands(void) {
-    NSString *path = [OUT_DIR stringByAppendingPathComponent:@"cmd.txt"];
-    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    if (!txt || txt.length == 0) return;
-    [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
-        NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (line.length == 0 || [line hasPrefix:@"#"]) continue;
-        wlog(LOG_CMD, @">>> %@", line);
-        @try { handleCommandLine(line); } @catch (NSException *e) { wlog(LOG_CMD, @"异常 %@", e.reason); }
-    }
+// -[CapitalFlowWidgetView onSeclectTabItem:]  [v24@0:8@16]
+static IMP o12 = NULL; static void h12(id s, SEL c, id a1) {
+    @try { wlog(LOG_REQ, @"\n##### onSeclectTabItem #####\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
+    if (o12) ((void (*)(id, SEL, id))o12)(s, c, a1);
 }
 
 /* ---------------- 安装 ---------------- */
@@ -364,44 +229,45 @@ static void installHooks(void) {
     if (gInstalled) return;
     gInstalled = YES;
     ensureDir();
-    wlog(LOG_MET, @"\n\n=========== WindDump v3 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n\n=========== WindDump v4 启动 pid=%d ===========", getpid());
 
-    const char *classes[] = { "SpeedRequestManage", "SQSkyClient", "SpeedRequest", "SQSkyReqMsg",
-        "MarketSubArgs", "OC_SPD_PagedRankingListReq", "OC_SPD_PagedRankingListRsp",
-        "CapitalFlowWidgetView", "ZJLXTabBarListViewController", NULL };
-    for (int i = 0; classes[i]; i++) dumpClassMethodsAll(classes[i]);
-
-    Class mgr = objc_getClass("SpeedRequestManage");
-    if (mgr) {
-        orig_doSpeedUp     = swz(mgr, "doSpeedUpRequest::", (IMP)hook_doSpeedUp);
-        orig_doSpeedUpData = swz(mgr, "doSpeedUpRequestWithData:", (IMP)hook_doSpeedUpData);
-        orig_resetParam    = swz(mgr, "resetSpeedParamForInt:", (IMP)hook_resetParam);
-    }
-    Class sky = objc_getClass("SQSkyClient");
-    if (sky) {
-        orig_SendSky    = swz(sky, "SendSkyThroughRequest:", (IMP)hook_SendSky);
-        orig_postMsg    = swz(sky, "postSkyThroughMsg_:", (IMP)hook_postMsg);
-        orig_subscribe2 = swz(sky, "subscribe:requestor:", (IMP)hook_subscribe2);
-        orig_subscribe1 = swz(sky, "subscribe_:", (IMP)hook_subscribe1);
-        orig_unsub      = swz(sky, "unSubscribe:", (IMP)hook_unsub);
-    }
-    Class sub = objc_getClass("MarketSubArgs");
-    if (sub) orig_subMarket = swz(sub, "sendRequest:", (IMP)hook_subMarket);
+    Class mgr  = objc_getClass("SpeedRequestManage");
+    Class sky  = objc_getClass("SQSkyClient");
+    Class sub  = objc_getClass("MarketSubArgs");
     Class rank = objc_getClass("OC_SPD_PagedRankingListReq");
-    if (rank) orig_subRankReq = swz(rank, "sendRequest:", (IMP)hook_subRankReq);
+    Class cf   = objc_getClass("CapitalFlowWidgetView");
 
-    const char *cbClasses[] = { "SpeedRequestManage", "SQSkyClient", "SpeedRequest",
-        "CapitalFlowWidgetView", "ZJLXTabBarListViewController", "OC_SPD_PagedRankingListRsp", NULL };
-    for (int i = 0; cbClasses[i]; i++) autoHookCallbacks(cbClasses[i]);
+    if (mgr) {
+        o1 = swz(mgr, "doSpeedUpRequest:", (IMP)h1);
+        o2 = swz(mgr, "doSpeedUpRequest::", (IMP)h2);
+        o3 = swz(mgr, "resetSpeedParamForInt:", (IMP)h3);
+        o4 = swz(mgr, "doneCloudIndicator:windcodes:obs:", (IMP)h4);
+        o5 = swz(mgr, "doneCloudPlateRankListIndicator:obs:", (IMP)h5);
+    }
+    if (sky) {
+        o6 = swz(sky, "SendSkyThroughRequest:", (IMP)h6);
+        o7 = swz(sky, "postSkyThroughMsg_:", (IMP)h7);
+    }
+    if (sub)  o8  = swz(sub, "sendRequest:", (IMP)h8);
+    if (rank) o9  = swz(rank, "sendRequest:", (IMP)h9);
+    if (cf) {
+        o10 = swz(cf, "onSpeedUpReceive:responseType:", (IMP)h10);
+        o11 = swz(cf, "onSpeedUpConnectReceive:responseType:", (IMP)h11);
+        o12 = swz(cf, "onSeclectTabItem:", (IMP)h12);
+    }
 
-    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) { pollCommands(); }];
-    wlog(LOG_MET, @"安装完成");
+    wlog(LOG_MET, @"v4 装配完成：12 个精确 hook（无盲 hook）");
 }
 
 __attribute__((constructor))
 static void WindDumpInit(void) {
     @autoreleasepool {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+        // 心跳：证明 dylib 确实被加载
+        @try {
+            ensureDir();
+            wlog(LOG_MET, @"[heartbeat] dylib 已加载 pid=%d", getpid());
+        } @catch (NSException *e) {}
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @try { installHooks(); }
             @catch (NSException *e) { ensureDir(); wlog(LOG_MET, @"安装失败: %@", e.reason); }
