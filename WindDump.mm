@@ -60,7 +60,6 @@ static void wlog(NSString *file, NSString *fmt, ...) {
         NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
         va_end(ap);
         NSString *path = [OUT_DIR stringByAppendingPathComponent:file];
-        if (maxPts == 0) return;// 空数据不覆盖缓存
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss.SSS";
         NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], body];
