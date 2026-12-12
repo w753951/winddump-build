@@ -454,7 +454,7 @@ static BOOL scrollStep(id rankView) {
         }
         if (maxRows <= 0) return NO;
 
-        gCurRow += 8;
+        gCurRow += 6;   // 步长放慢，给数值列留出加载时间
         if (gCurRow >= maxRows) { gCurRow = 0; gScanPass++; }
 
         for (UITableView *tv in tables) {
@@ -474,7 +474,7 @@ static BOOL scrollStep(id rankView) {
     } @catch (NSException *e) { return NO; }
 }
 
-// 一行文本采集并合并（按首列去重）
+// 一行文本采集并合并（首列去重，有数值的版本优先）
 static void collectCurrentScreen(id rankView) {
     @try {
         NSArray *rows = rebuildTable(rankView);
@@ -483,7 +483,18 @@ static void collectCurrentScreen(id rankView) {
             if (r.count < 2) continue;
             NSString *key = r[0];
             if ([key isEqualToString:@"行业名称"]) continue;   // 表头
-            if (!gScanRowsDict[key]) gScanRowsDict[key] = r;
+
+            // 判断这一行是否带真实数值（第 3 列不是 "--"）
+            BOOL newHasData = (r.count >= 3 && ![r[2] isEqualToString:@"--"]);
+            NSArray *old = gScanRowsDict[key];
+            BOOL oldHasData = (old && old.count >= 3 && ![old[2] isEqualToString:@"--"]);
+
+            if (!old) {
+                gScanRowsDict[key] = r;          // 首次见到
+            } else if (newHasData && !oldHasData) {
+                gScanRowsDict[key] = r;          // 旧的是空值，用新的覆盖
+            }
+            // 否则保留已有的（避免有值被 "--" 冲掉）
         }
     } @catch (NSException *e) {}
 }
