@@ -370,7 +370,7 @@ static NSData *handlePath(NSString *path) {
         [gLock unlock];
 
         if (!all) {
-            return jsonResponse(@{ @"code": -2,
+            return jsonResponse(@{ @"code": @(-2),
                                    @"msg": @"还没有数据。请先进入 App 的资金流向页面，等榜单加载出来。" });
         }
 
@@ -389,7 +389,7 @@ static NSData *handlePath(NSString *path) {
             filtered = [[filtered subarrayWithRange:NSMakeRange(0, (NSUInteger)limit)] mutableCopy];
         }
 
-        NSDictionary *out = @{ @"code": 0,
+        NSDictionary *out = @{ @"code": @0,
                                @"time": t ?: @"",
                                @"responseType": @(rt),
                                @"total": @(all.count),
@@ -398,7 +398,7 @@ static NSData *handlePath(NSString *path) {
         return jsonResponse(out);
     }
 
-    return jsonResponse(@{ @"code": -404, @"msg": @"未知路径，访问 / 看帮助" });
+    return jsonResponse(@{ @"code": @(-404), @"msg": @"未知路径，访问 / 看帮助" });
 }
 
 static void *httpThread(void *arg) {
