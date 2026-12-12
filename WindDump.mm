@@ -1746,6 +1746,364 @@ static NSData *jsonResponse(id obj) {
     return d;
 }
 
+/* ================= v65：/ui 与 /cmd（程序化刷新行业榜） =================
+   路线 A 优先：先在模型层找 rankListDataSource，有就直接读；
+   没有（界面不在行业页 / 视图被回收）才降级到 B：程序化切 tab。 */
+
+static void runOnMain(void (^blk)(void)) {
+    if ([NSThread isMainThread]) { blk(); return; }
+    // 用 semaphore 而不是 dispatch_sync：主线程万一卡住，最多等 3 秒就放弃，绝不拖死 HTTP 线程
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { blk(); } @catch (NSException *e) {}
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+}
+
+static UIWindow *keyWindowNow(void) {
+    UIWindow *key = nil;
+    @try {
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if ([w isKeyWindow]) { key = w; break; }
+        }
+        if (!key) {
+            for (UIWindow *w in [UIApplication sharedApplication].windows) {
+                if (!w.hidden && w.windowLevel == UIWindowLevelNormal) { key = w; break; }
+            }
+        }
+    } @catch (NSException *e) {}
+    return key;
+}
+
+static NSString *viewTextOf(UIView *v) {
+    NSMutableString *s = [NSMutableString string];
+    @try {
+        if ([v isKindOfClass:[UILabel class]]) {
+            NSString *t = ((UILabel *)v).text;
+            if (t.length) [s appendString:t];
+        }
+        if ([v isKindOfClass:[UIButton class]]) {
+            NSString *t = [(UIButton *)v titleForState:UIControlStateNormal];
+            if (t.length) [s appendString:t];
+        }
+        if (v.accessibilityLabel.length) [s appendString:v.accessibilityLabel];
+        if (!s.length && v.subviews.count && v.subviews.count <= 8) {
+            for (UIView *sub in v.subviews) {
+                if ([sub isKindOfClass:[UILabel class]]) {
+                    NSString *t = ((UILabel *)sub).text;
+                    if (t.length) { [s appendString:t]; break; }
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+    return s.length > 60 ? [s substringToIndex:60] : s;
+}
+
+/* 视图树快照（调用方保证在主线程） */
+static NSArray *collectViewNodes(UIWindow *key, NSUInteger maxNodes, NSUInteger maxDepth) {
+    if (!key) return nil;
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:key];
+    NSMutableArray *depths = [NSMutableArray arrayWithObject:@(0)];
+    while (stack.count && out.count < maxNodes) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        NSUInteger d = [[depths lastObject] unsignedIntegerValue];
+        [depths removeLastObject];
+        CGRect r = CGRectZero;
+        @try { r = [v convertRect:v.bounds toView:key]; } @catch (NSException *e) {}
+        NSString *txt = viewTextOf(v);
+        [out addObject:@{
+            @"cls": NSStringFromClass([v class]),
+            @"text": txt ?: @"",
+            @"x": @((int)r.origin.x), @"y": @((int)r.origin.y),
+            @"w": @((int)r.size.width), @"h": @((int)r.size.height),
+            @"depth": @(d),
+            @"ctrl": @([v isKindOfClass:[UIControl class]])
+        }];
+        if (d >= maxDepth) continue;
+        NSArray *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--) {
+            [stack addObject:subs[i]];
+            [depths addObject:@(d + 1)];
+        }
+    }
+    return out;
+}
+
+/* 找文字等于 name 的视图（调用方保证在主线程） */
+static NSArray *findViewsWithText(UIWindow *key, NSString *name, NSUInteger maxDepth) {
+    NSMutableArray *hits = [NSMutableArray array];
+    if (!key || !name.length) return hits;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:key];
+    NSMutableArray *depths = [NSMutableArray arrayWithObject:@(0)];
+    while (stack.count && hits.count < 200) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        NSUInteger d = [[depths lastObject] unsignedIntegerValue];
+        [depths removeLastObject];
+        NSString *t = viewTextOf(v);
+        if (t.length && [t isEqualToString:name]) [hits addObject:v];
+        if (d >= maxDepth) continue;
+        for (UIView *s in v.subviews) {
+            [stack addObject:s];
+            [depths addObject:@(d + 1)];
+        }
+    }
+    return hits;
+}
+
+/* 找「万得全A / 指数 / 行业 / 概念 / 沪深港通」那个分段控件（主线程） */
+static id findMainTabSeg(UIWindow *key) {
+    if (!key) return nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:key];
+    int guard = 0;
+    while (stack.count && guard++ < 6000) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn containsString:@"SegmentedControl"]) {
+            @try {
+                id segs = [v valueForKey:@"segments"];
+                if ([segs isKindOfClass:[NSArray class]]) {
+                    for (id sg in (NSArray *)segs) {
+                        NSString *t = segText(sg);
+                        if (t.length && [t containsString:@"万得全A"]) return v;
+                    }
+                }
+            } @catch (NSException *e) {}
+        }
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+    return nil;
+}
+
+/* 触发点击：自身/祖先 UIControl，或祖先 UICollectionViewCell（主线程） */
+static BOOL fireControl(UIView *v) {
+    UIView *cur = v;
+    int guard = 0;
+    while (cur && guard++ < 14) {
+        @try {
+            if ([cur isKindOfClass:[UIControl class]]) {
+                [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+                return YES;
+            }
+        } @catch (NSException *e) {}
+        if ([cur isKindOfClass:[UICollectionViewCell class]]) {
+            UIView *sv = cur.superview;
+            int g2 = 0;
+            while (sv && ![sv isKindOfClass:[UICollectionView class]] && g2++ < 14) sv = sv.superview;
+            if ([sv isKindOfClass:[UICollectionView class]]) {
+                UICollectionView *cv = (UICollectionView *)sv;
+                @try {
+                    NSIndexPath *ip = [cv indexPathForCell:(UICollectionViewCell *)cur];
+                    if (ip) {
+                        [cv selectItemAtIndexPath:ip animated:NO
+                                 scrollPosition:UICollectionViewScrollPositionNone];
+                        id dg = cv.delegate;
+                        if ([dg respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)])
+                            [dg collectionView:cv didSelectItemAtIndexPath:ip];
+                        return YES;
+                    }
+                } @catch (NSException *e) {}
+            }
+        }
+        cur = cur.superview;
+    }
+    return NO;
+}
+
+/* 找行业榜数据源（主线程）。先试 gRankView，再全树扫 viewController */
+static id findRankDataSource(void) {
+    if (gRankView) {
+        @try {
+            id vc = [gRankView valueForKey:@"viewController"];
+            if (vc) {
+                id ds = nil;
+                @try { ds = [vc valueForKey:@"rankListDataSource"]; } @catch (NSException *e) {}
+                if (!ds) { @try { ds = [vc valueForKey:@"dataSource"]; } @catch (NSException *e) {} }
+                if (ds) return ds;
+            }
+        } @catch (NSException *e) {}
+    }
+    UIWindow *key = keyWindowNow();
+    if (!key) return nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:key];
+    int guard = 0;
+    while (stack.count && guard++ < 8000) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        id vc = nil;
+        @try { vc = [v valueForKey:@"viewController"]; } @catch (NSException *e) {}
+        if (vc) {
+            id ds = nil;
+            @try { ds = [vc valueForKey:@"rankListDataSource"]; } @catch (NSException *e) {}
+            if (ds) return ds;
+        }
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+    return nil;
+}
+
+/* 在主线程里读一次行业数据，返回 rows（可为 nil） */
+static NSArray *readIndustryRowsNow(int *filledOut) {
+    id ds = findRankDataSource();
+    if (!ds) return nil;
+    NSArray *rows = collectIndustryFromModel(ds);
+    if (!rows.count) return nil;
+    NSUInteger fv = 0;
+    for (NSArray *r in rows) {
+        if (![r isKindOfClass:[NSArray class]]) continue;
+        for (NSUInteger i = 3; i < r.count; i++) {
+            if (stringOfAny(r[i]).length) { fv++; break; }
+        }
+    }
+    if (filledOut) *filledOut = (int)fv;
+    return rows;
+}
+
+/* ---------- /cmd?op=refresh_industry ---------- */
+static NSData *cmdRefreshIndustry(void) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+    __block NSString *hitCls = nil;
+    __block NSString *beforeTab = nil;
+    __block BOOL switched = NO;
+    __block NSInteger origIdx = -1;
+    __block id segRef = nil;
+    __block NSArray *hint = nil;
+    __block NSArray *rows = nil;
+    __block int filled = 0;
+    __block BOOL restored = NO;
+
+    runOnMain(^{
+        UIWindow *key = keyWindowNow();
+        if (!key) return;
+        id seg = findMainTabSeg(key);
+        if (seg) {
+            segRef = seg;
+            @try { origIdx = [[seg valueForKey:@"selectedSegmentIndex"] integerValue]; }
+            @catch (NSException *e) {}
+        }
+        NSArray *hits = findViewsWithText(key, @"行业", 30);
+        if (!hits.count) {
+            // 给点候选，方便排查
+            NSMutableArray *cand = [NSMutableArray array];
+            NSArray *all = collectViewNodes(key, 4000, 30);
+            for (NSDictionary *n in all) {
+                NSString *t = n[@"text"];
+                if ([t containsString:@"行业"]) {
+                    [cand addObject:n];
+                    if (cand.count >= 12) break;
+                }
+            }
+            hint = cand;
+            return;
+        }
+        UIView *pick = nil;
+        for (UIView *v in hits) {
+            if ([v isKindOfClass:[UIControl class]]) { pick = v; break; }
+        }
+        if (!pick) {
+            // 取最深的那个（叶子优先，避免命中导航栏标题）
+            NSUInteger bestDepth = 0;
+            for (UIView *v in hits) {
+                NSUInteger d = 0;
+                UIView *p = v;
+                while (p) { d++; p = p.superview; }
+                if (d >= bestDepth) { bestDepth = d; pick = v; }
+            }
+        }
+        if (pick) hitCls = NSStringFromClass([pick class]);
+        beforeTab = hitCls;
+        switched = pick ? fireControl(pick) : NO;
+    });
+
+    if (!hitCls) {
+        return jsonResponse(@{ @"code": @(-10), @"msg": @"未找到『行业』控件",
+                               @"nodes_hint": hint ?: @[] });
+    }
+
+    // 路线 A：切完先看模型层（若本来就在行业页，这里立刻就有）
+    double waited = 0;
+    while (waited < 6.0) {
+        if ([deadline timeIntervalSinceNow] < 1.0) break;
+        __block NSArray *r = nil;
+        __block int f = 0;
+        runOnMain(^{ r = readIndustryRowsNow(&f); });
+        if (r && f >= 100) { rows = r; filled = f; break; }
+        if (r && !rows) { rows = r; filled = f; }
+        [NSThread sleepForTimeInterval:1.0];
+        waited += 1.0;
+    }
+
+    // 切回原 tab
+    if (segRef && origIdx >= 0) {
+        __block id s = segRef;
+        __block NSInteger oi = origIdx;
+        __block BOOL ok = NO;
+        runOnMain(^{
+            @try {
+                [s setValue:@(oi) forKey:@"selectedSegmentIndex"];
+                if ([s respondsToSelector:@selector(sendActionsForControlEvents:)])
+                    [(UIControl *)s sendActionsForControlEvents:UIControlEventValueChanged];
+                ok = YES;
+            } @catch (NSException *e) {}
+        });
+        restored = ok;
+    }
+
+    if (!rows) {
+        return jsonResponse(@{ @"code": @(-11),
+                               @"msg": @"切到行业页后仍读不到数据（超时或页面未渲染）",
+                               @"switched": @(switched), @"hit": hitCls ?: @"" });
+    }
+
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss";
+    NSString *t = [df stringFromDate:[NSDate date]];
+    return jsonResponse(@{ @"code": @0, @"time": t,
+                           @"switched": @(switched), @"hit": hitCls ?: @"",
+                           @"restored": @(restored),
+                           @"source": @"model",
+                           @"count": @(rows.count), @"filled": @(filled),
+                           @"rows": rows });
+}
+
+/* ---------- /cmd?op=switch_tab&name=概念 ---------- */
+static NSData *cmdSwitchTab(NSString *name) {
+    if (!name.length) return jsonResponse(@{ @"code": @(-9), @"msg": @"缺少 name 参数" });
+    __block BOOL ok = NO;
+    __block NSString *hitCls = nil;
+    __block NSArray *hint = nil;
+    runOnMain(^{
+        UIWindow *key = keyWindowNow();
+        if (!key) return;
+        NSArray *hits = findViewsWithText(key, name, 30);
+        if (!hits.count) {
+            NSMutableArray *cand = [NSMutableArray array];
+            NSArray *all = collectViewNodes(key, 4000, 30);
+            for (NSDictionary *n in all) {
+                if ([n[@"text"] containsString:name]) {
+                    [cand addObject:n];
+                    if (cand.count >= 12) break;
+                }
+            }
+            hint = cand;
+            return;
+        }
+        UIView *pick = hits.firstObject;
+        for (UIView *v in hits) {
+            if ([v isKindOfClass:[UIControl class]]) { pick = v; break; }
+        }
+        hitCls = NSStringFromClass([pick class]);
+        ok = fireControl(pick);
+    });
+    if (!hitCls) return jsonResponse(@{ @"code": @(-10), @"msg": @"未找到目标控件",
+                                        @"name": name, @"nodes_hint": hint ?: @[] });
+    return jsonResponse(@{ @"code": @0, @"switched": @(ok), @"hit": hitCls, @"name": name });
+}
+
 static NSData *handlePath(NSString *path) {
     NSString *p = path;
     NSRange qr = [path rangeOfString:@"?"];
@@ -1764,7 +2122,10 @@ static NSData *handlePath(NSString *path) {
              "GET /fundflow                  全部最新数据\n"
              "GET /fundflow?limit=20         限制条数\n"
              "GET /fundflow?code=884028      按代码查\n"
-             "GET /status                    运行状态\n",
+             "GET /status                    运行状态\n"
+             "GET /ui                        当前视图树（诊断）\n"
+             "GET /cmd?op=refresh_industry   程序化切到行业 tab 并刷新\n"
+             "GET /cmd?op=switch_tab&name=概念  只切 tab\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -1784,6 +2145,27 @@ static NSData *handlePath(NSString *path) {
         };
         [gLock unlock];
         return jsonResponse(d);
+    }
+
+    if ([p isEqualToString:@"/ui"]) {
+        __block NSArray *nodes = nil;
+        runOnMain(^{ nodes = collectViewNodes(keyWindowNow(), 4000, 30); });
+        if (!nodes) return jsonResponse(@{ @"code": @(-7), @"msg": @"拿不到 keyWindow" });
+        return jsonResponse(@{ @"code": @0, @"count": @(nodes.count), @"nodes": nodes });
+    }
+
+    if ([p isEqualToString:@"/cmd"]) {
+        NSString *op = nil, *tabName = nil;
+        for (NSString *kv in [query componentsSeparatedByString:@"&"]) {
+            NSArray *parts = [kv componentsSeparatedByString:@"="];
+            if (parts.count != 2) continue;
+            if ([parts[0] isEqualToString:@"op"]) op = parts[1];
+            if ([parts[0] isEqualToString:@"name"])
+                tabName = [parts[1] stringByRemovingPercentEncoding] ?: parts[1];
+        }
+        if ([op isEqualToString:@"refresh_industry"]) return cmdRefreshIndustry();
+        if ([op isEqualToString:@"switch_tab"]) return cmdSwitchTab(tabName);
+        return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab" });
     }
 
     if ([p isEqualToString:@"/industry"]) {
@@ -1983,7 +2365,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v64 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v65 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2324,9 +2706,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v64 周期轮扫 + /multi 端点（电脑端可直接拉多周期）");
+    wlog(LOG_MET, @"v65 周期轮扫 + /multi + /ui + /cmd（程序化刷新行业榜）");
 
-    wlog(LOG_MET, @"v64 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v65 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
