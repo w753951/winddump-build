@@ -971,6 +971,9 @@ static void installHooks(void) {
     }
 
     // v17：dump 曲线候选类的方法表
+    dumpClassMethods("MoneyFlowMoneyFlowView");
+    dumpClassMethods("WUChart");
+    dumpClassMethods("WUTrendLineChart");
     dumpClassMethods("IndustryAndConceptCapsuleView");
     dumpClassMethods("IndexCapsuleView");
 
