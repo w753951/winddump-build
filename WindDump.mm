@@ -496,6 +496,178 @@ static id hCell(id s, SEL c, id tv, id indexPath) {
 static NSMutableSet *gViewClasses = nil;
 static NSArray *gIndustryRows = nil;
 static NSString *gIndustryTime = nil;
+static int gModelRowCount = 0;            // v54：模型层拿到的行数（0 = 还没成功）
+
+/* ---------------- v54：直接从模型树取行业榜数值（不依赖读屏） ---------------- */
+
+// 安全读 @ 类型 ivar：先验指针再转，避免 SIGBUS
+static id safeIvarObject(id obj, Ivar iv) {
+    if (!obj || !iv) return nil;
+    const char *t = ivar_getTypeEncoding(iv);
+    if (!t || t[0] != '@') return nil;
+    char *base = (char *)(__bridge void *)obj;
+    void *raw = *(void **)(base + ivar_getOffset(iv));
+    if (!raw) return nil;
+    Class vc = object_getClass((__bridge id)raw);
+    if (!vc) return nil;
+    return (__bridge id)raw;
+}
+
+// 沿继承链按名字找 ivar 并取值（KVC 没有 getter 时用）
+static id ivarObjectNamed(id obj, const char *name) {
+    if (!obj || !name) return nil;
+    for (Class c = object_getClass(obj); c && c != [NSObject class]; c = class_getSuperclass(c)) {
+        Ivar iv = class_getInstanceVariable(c, name);
+        if (iv) {
+            id v = safeIvarObject(obj, iv);
+            if (v) return v;
+        }
+    }
+    return nil;
+}
+
+static NSString *stringOfAny(id v) {
+    if (!v) return @"";
+    if ([v isKindOfClass:[NSString class]]) return v;
+    if ([v isKindOfClass:[NSNumber class]]) return [v stringValue];
+    @try {
+        if ([v isKindOfClass:[NSAttributedString class]])
+            return [(NSAttributedString *)v string] ?: @"";
+        if ([v respondsToSelector:@selector(stringValue)]) {
+            NSString *s = [(id)v stringValue];
+            if ([s isKindOfClass:[NSString class]] && s.length) return s;
+        }
+        NSString *d = [v description];
+        if (d.length > 200) d = [d substringToIndex:200];
+        return d ?: @"";
+    } @catch (NSException *e) { return @""; }
+}
+
+// 一个 RankListCellModel（或任意 cell 对象）里抽值：先试常见字段名，再兜底扫 ivar
+static NSString *cellValueOf(id cell) {
+    if (!cell) return @"";
+    if ([cell isKindOfClass:[NSString class]] || [cell isKindOfClass:[NSNumber class]])
+        return stringOfAny(cell);
+    static const char *pref[] = {
+        "mValue", "_mValue", "value", "_value", "mText", "_mText",
+        "mTitle", "mTitleText", "mDisplayValue", "mShowValue",
+        "mStrValue", "mContent", "mDataString", "mNumber", NULL
+    };
+    for (int i = 0; pref[i]; i++) {
+        id v = ivarObjectNamed(cell, pref[i]);
+        NSString *s = stringOfAny(v);
+        if (s.length) return s;
+    }
+    unsigned int n = 0;
+    Ivar *ivs = class_copyIvarList(object_getClass(cell), &n);
+    NSString *found = nil;
+    for (unsigned int i = 0; i < n && !found; i++) {
+        @try {
+            id v = safeIvarObject(cell, ivs[i]);
+            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length])
+                found = v;
+            else if ([v isKindOfClass:[NSNumber class]])
+                found = [(NSNumber *)v stringValue];
+        } @catch (NSException *e) {}
+    }
+    if (ivs) free(ivs);
+    return found ?: @"";
+}
+
+// 一次遍历 unitModelByCodeDict → sectionItem → indicatorCellDict，返回 124 行
+// 行格式：[名称, 代码, 指标0值, 指标1值, ...]（指标顺序 = ds.indicatorList）
+static NSArray *collectIndustryFromModel(id ds) {
+    NSMutableArray *rows = [NSMutableArray array];
+    @try {
+        if (!ds) return rows;
+        id dict = ivarObjectNamed(ds, "unitModelByCodeDict");
+        if (![dict isKindOfClass:[NSDictionary class]] || [(NSDictionary *)dict count] == 0)
+            return rows;
+
+        id codeList  = ivarObjectNamed(ds, "sectionWindCodeList");
+        id idxList   = ivarObjectNamed(ds, "indicatorList");
+        NSArray *indicators = [idxList isKindOfClass:[NSArray class]] ? (NSArray *)idxList : @[];
+        NSArray *order = ([codeList isKindOfClass:[NSArray class]] && [(NSArray *)codeList count])
+            ? (NSArray *)codeList
+            : [[(NSDictionary *)dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        if (!order) order = [NSArray array];
+
+        for (id code in order) {
+            @try {
+                id unit = [(NSDictionary *)dict objectForKey:code];
+                if (!unit) continue;
+                id item = ivarObjectNamed(unit, "sectionItem");
+                if (!item) continue;
+                id cd = ivarObjectNamed(item, "indicatorCellDict");
+
+                NSMutableArray *vals = [NSMutableArray array];
+                NSString *name = @"";
+                NSMutableDictionary *byInd = [NSMutableDictionary dictionary];
+                if ([cd isKindOfClass:[NSDictionary class]]) {
+                    for (id k in (NSDictionary *)cd) {
+                        id cell = [(NSDictionary *)cd objectForKey:k];
+                        NSString *val = cellValueOf(cell);
+                        NSString *ks = [k isKindOfClass:[NSNumber class]] ? [(NSNumber *)k stringValue]
+                                                                       : stringOfAny(k);
+                        byInd[ks] = val;
+                        if ([ks isEqualToString:@"131"] && val.length) name = val;
+                    }
+                }
+                for (id ind in indicators) {
+                    NSString *ks = [ind isKindOfClass:[NSNumber class]] ? [(NSNumber *)ind stringValue]
+                                                                       : stringOfAny(ind);
+                    [vals addObject:byInd[ks] ?: @""];
+                }
+                if (!name.length) name = stringOfAny(ivarObjectNamed(item, "sectionName"));
+                if (!name.length) name = stringOfAny(byInd[@"131"]);
+                if (!name.length) name = stringOfAny(code);
+
+                NSMutableArray *row = [NSMutableArray arrayWithCapacity:vals.count + 2];
+                [row addObject:name];
+                [row addObject:stringOfAny(code)];
+                [row addObjectsFromArray:vals];
+                [rows addObject:row];
+            } @catch (NSException *e) {}
+        }
+    } @catch (NSException *e) {}
+    return rows;
+}
+
+// 模型层结果落盘 + 覆盖 /industry 数据源
+static void publishIndustryModel(NSArray *rows) {
+    if (!rows.count) return;
+    @try {
+        NSMutableArray *clean = [NSMutableArray array];
+        for (id r in rows) {
+            if (![r isKindOfClass:[NSArray class]]) continue;
+            BOOL hasAny = NO;
+            for (NSUInteger i = 2; i < [(NSArray *)r count]; i++) {
+                if ([stringOfAny(((NSArray *)r)[i]) length]) { hasAny = YES; break; }
+            }
+            if (hasAny) [clean addObject:r];
+        }
+        if (!clean.count) return;
+
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        NSString *t = [df stringFromDate:[NSDate date]];
+        [gLock lock];
+        gIndustryRows = clean;
+        gIndustryTime = t;
+        gModelRowCount = (int)clean.count;
+        [gLock unlock];
+
+        NSMutableString *txt = [NSMutableString string];
+        for (NSArray *r in clean) [txt appendFormat:@"%@\n", [r componentsJoinedByString:@" | "]];
+        [txt writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.txt"]
+              atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:
+                      @{ @"time": t ?: @"", @"source": @"model",
+                         @"headers": @[@"行业名称", @"代码"], @"rows": clean }
+                                                    options:NSJSONWritingPrettyPrinted error:nil];
+        if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.json"] atomically:YES];
+    } @catch (NSException *e) {}
+}
 
 // 自动滚动采集用的状态
 static UIView *gRankView = nil;
@@ -1311,12 +1483,14 @@ static NSData *handlePath(NSString *path) {
         [gLock lock];
         NSArray *rows = gIndustryRows;
         NSString *t = gIndustryTime;
+        int model = gModelRowCount;
         [gLock unlock];
         if (!rows) {
             return jsonResponse(@{ @"code": @(-4),
                                    @"msg": @"还没有行业榜单数据。请切到「行业」tab 并等表格渲染出来。" });
         }
         return jsonResponse(@{ @"code": @0, @"time": t ?: @"",
+                               @"source": model ? @"model" : @"screen",
                                @"count": @(rows.count), @"rows": rows });
     }
 
@@ -1485,7 +1659,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v7 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v54 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -1760,6 +1934,23 @@ static void installHooks(void) {
                             [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"ranklistmodel.txt"]
                                atomically:YES encoding:NSUTF8StringEncoding error:nil];
                         } @catch (NSException *e) {}
+
+                        // v54：从模型树直接取 124 行 × 全指标，不依赖读屏
+                        @try {
+                            NSArray *mrows = collectIndustryFromModel(ds);
+                            if (mrows.count) {
+                                if (gModelRowCount != (int)mrows.count) {
+                                    wlog(LOG_CURVE, @"[MODEL] 模型层行业榜 count=%lu",
+                                         (unsigned long)mrows.count);
+                                    NSArray *first = mrows.firstObject;
+                                    if (first) wlog(LOG_CURVE, @"[MODEL] 首行 = %@",
+                                                    [first componentsJoinedByString:@" | "]);
+                                }
+                                publishIndustryModel(mrows);
+                            } else if (gModelRowCount == 0) {
+                                wlog(LOG_CURVE, @"[MODEL] collectIndustryFromModel 返回 0 行（cellDict 仍为空）");
+                            }
+                        } @catch (NSException *e) {}
                     }
                 } @catch (NSException *e) {}
             }
@@ -1767,7 +1958,7 @@ static void installHooks(void) {
     }];
     wlog(LOG_MET, @"v40 滚动采集已启动（2.5s/步，步长 4 行）");
 
-    wlog(LOG_MET, @"v7 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v54 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
