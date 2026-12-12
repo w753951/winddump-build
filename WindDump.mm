@@ -697,6 +697,8 @@ static int periodFromIndicatorList(id indList) {
     }
     return -1;
 }
+static NSString *gLastPage = nil;                 // v69：最近一次看到的真实页面
+static NSString *gPeriodPage[5] = { nil, nil, nil, nil, nil };   // 每个周期数据来自哪页
 static NSMutableDictionary *gAccumByPeriod = nil;   // @(period) -> {code: row}
 
 static void ensureProbeIds(void) {
@@ -724,6 +726,7 @@ static void writeIndustryMulti(void) {
             }
             if (rows.count >= 100 && filled >= 100) ready++;
             [periods addObject:@{ @"index": @(i), @"name": kPeriodNames[i],
+                                  @"page": gPeriodPage[i] ?: @"unknown",
                                   @"count": @(rows.count), @"filled": @(filled),
                                   @"rows": rows }];
         }
@@ -733,6 +736,8 @@ static void writeIndustryMulti(void) {
                       @{ @"time": [df stringFromDate:[NSDate date]],
                          @"source": @"model",
                          @"scheme": @"indicator-id",
+                         @"page": @"industry",
+                         @"last_page": gLastPage ?: @"unknown",
                          @"ready": @(ready >= 5),
                          @"periods": periods }
                                                     options:NSJSONWritingPrettyPrinted error:nil];
@@ -800,6 +805,7 @@ static void publishIndustryModel(NSArray *rows, int period) {
         df.dateFormat = @"HH:mm:ss";
         NSString *t = [df stringFromDate:[NSDate date]];
         gPeriodRows[@(period)] = out;
+        if (period >= 0 && period < 5) gPeriodPage[period] = @"industry";
 
         if (period == 0) {
             [gLock lock];
@@ -1937,6 +1943,20 @@ static BOOL fireControl(UIView *v) {
     return NO;
 }
 
+/* v69：当前榜单属于哪个页面（给电脑端一个明确标记，不靠代码前缀猜） */
+static NSString *pageTagOf(id ds) {
+    if (!ds) return @"unknown";
+    id codes = ivarObjectNamed(ds, "sectionWindCodeList");
+    if (![codes isKindOfClass:[NSArray class]] || [(NSArray *)codes count] == 0) return @"unknown";
+    NSString *first = stringOfAny([(NSArray *)codes firstObject]);
+    if (!first.length) return @"unknown";
+    if ([first hasPrefix:@"801"]) return @"industry";
+    if ([first hasPrefix:@"884"] || [first hasPrefix:@"885"] || [first hasPrefix:@"886"]) return @"concept";
+    if ([first hasPrefix:@"0000"] || [first hasPrefix:@"3990"] || [first hasPrefix:@"399"]) return @"index";
+    if ([first hasPrefix:@"HK"] || [first hasPrefix:@"h"]) return @"shsc";
+    return @"unknown";
+}
+
 /* 校验是不是「行业榜」的数据源：124 个 801xxx.SI 左右（概念榜是 884xxx.WI / 377 个） */
 static BOOL looksLikeIndustryDS(id ds) {
     if (!ds) return NO;
@@ -2099,6 +2119,7 @@ static NSData *cmdRefreshIndustry(void) {
                            @"period": @(periodNow),
                            @"period_name": (periodNow >= 0 && periodNow < 5) ? kPeriodNames[periodNow] : @"",
                            @"source": @"model",
+                           @"page": @"industry", @"last_page": gLastPage ?: @"unknown",
                            @"count": @(rows.count), @"filled": @(filled),
                            @"rows": rows });
 }
@@ -2174,6 +2195,7 @@ static NSData *handlePath(NSString *path) {
             @"cachedCount": @(gLatestItems.count),
             @"cachedTime": gLatestTime ?: @"",
             @"responseType": @(gLatestRsp),
+            @"page": gLastPage ?: @"unknown",
             @"pidFile": [OUT_DIR stringByAppendingPathComponent:@"data.json"]
         };
         [gLock unlock];
@@ -2220,6 +2242,7 @@ static NSData *handlePath(NSString *path) {
         }
         return jsonResponse(@{ @"code": @0, @"time": t ?: @"",
                                @"source": model ? @"model" : @"screen",
+                               @"page": @"industry", @"last_page": gLastPage ?: @"unknown",
                                @"count": @(rows.count), @"filled": @(filled),
                                @"rows": rows });
     }
@@ -2404,7 +2427,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v68 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v69 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2676,6 +2699,15 @@ static void installHooks(void) {
                     if (!ds) {
                         @try { ds = [vc valueForKey:@"dataSource"]; } @catch (NSException *e) {}
                     }
+                    if (ds) {
+                        NSString *pg = pageTagOf(ds);
+                        static NSString *lastPg = nil;
+                        if (!lastPg || ![lastPg isEqualToString:pg]) {
+                            wlog(LOG_CURVE, @"[PAGE] 当前页 = %@", pg);
+                            lastPg = [pg copy];
+                        }
+                        gLastPage = pg;
+                    }
                     if (looksLikeIndustryDS(ds)) {
                         // v56：全量 dump 降到 20s 一次，免得 4s 采样的日志把 App 拖死
                         static int rlmTick = 0;
@@ -2748,9 +2780,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v68 周期按 ID 识别 + 数据源校验（只认 124 个 801xxx.SI）");
+    wlog(LOG_MET, @"v69 周期按 ID 识别 + 数据源校验 + page 标记");
 
-    wlog(LOG_MET, @"v68 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v69 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
