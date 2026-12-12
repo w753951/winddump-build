@@ -25,6 +25,7 @@
 #import <arpa/inet.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <math.h>
 
 #define OUT_DIR   @"/var/mobile/Documents/WindDump"
 #define LOG_REQ   @"req.log"
@@ -175,7 +176,11 @@ static NSArray *parseSubData(id subData) {
                             }
                             if (dv) {
                                 double val = [dv doubleValue];
-                                d[[NSString stringWithFormat:@"n%d", iid]] = @(val);
+                                // 关键：Wind 的 DoubleValue 经常是 nan/inf，
+                                // 直接塞进字典会让 NSJSONSerialization 整体失败
+                                if (isfinite(val)) {
+                                    d[[NSString stringWithFormat:@"n%d", iid]] = @(val);
+                                }
                             }
                             if (tc) d[[NSString stringWithFormat:@"c%d", iid]] = tc;
                         } @catch (NSException *e) {}
