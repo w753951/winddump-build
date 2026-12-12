@@ -1530,6 +1530,11 @@ static void installHooks(void) {
              o43!=NULL, o44!=NULL, o45!=NULL, o46!=NULL, o47!=NULL);
     }
 
+    // v42：dump RankListDetailsController 方法表，找刷新/重载入口
+    dumpClassMethods("RankListDetailsController");
+    dumpClassMethods("MultipleTableView");
+    dumpClassMethods("HeaderViewCell");
+
     // 起 HTTP 线程
     pthread_t th;
     pthread_create(&th, NULL, httpThread, NULL);
