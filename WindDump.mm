@@ -1937,6 +1937,20 @@ static BOOL fireControl(UIView *v) {
     return NO;
 }
 
+/* 校验是不是「行业榜」的数据源：124 个 801xxx.SI 左右（概念榜是 884xxx.WI / 377 个） */
+static BOOL looksLikeIndustryDS(id ds) {
+    if (!ds) return NO;
+    id codes = ivarObjectNamed(ds, "sectionWindCodeList");
+    if (![codes isKindOfClass:[NSArray class]]) return NO;
+    NSUInteger n = [(NSArray *)codes count];
+    if (n < 50 || n > 200) return NO;
+    NSString *first = stringOfAny([(NSArray *)codes firstObject]);
+    if (first.length && ![first hasPrefix:@"801"]) return NO;
+    id dict = ivarObjectNamed(ds, "unitModelByCodeDict");
+    if ([dict isKindOfClass:[NSDictionary class]] && [(NSDictionary *)dict count] > 300) return NO;
+    return YES;
+}
+
 /* 找行业榜数据源（主线程）。先试 gRankView，再全树扫 viewController */
 static id findRankDataSource(void) {
     if (gRankView) {
@@ -1946,7 +1960,7 @@ static id findRankDataSource(void) {
                 id ds = nil;
                 @try { ds = [vc valueForKey:@"rankListDataSource"]; } @catch (NSException *e) {}
                 if (!ds) { @try { ds = [vc valueForKey:@"dataSource"]; } @catch (NSException *e) {} }
-                if (ds) return ds;
+                if (looksLikeIndustryDS(ds)) return ds;
             }
         } @catch (NSException *e) {}
     }
@@ -1962,7 +1976,7 @@ static id findRankDataSource(void) {
         if (vc) {
             id ds = nil;
             @try { ds = [vc valueForKey:@"rankListDataSource"]; } @catch (NSException *e) {}
-            if (ds) return ds;
+            if (looksLikeIndustryDS(ds)) return ds;
         }
         for (UIView *s in v.subviews) [stack addObject:s];
     }
@@ -1970,9 +1984,13 @@ static id findRankDataSource(void) {
 }
 
 /* 在主线程里读一次行业数据，返回 rows（可为 nil） */
-static NSArray *readIndustryRowsNow(int *filledOut) {
+static NSArray *readIndustryRowsNow(int *filledOut, int *periodOut) {
     id ds = findRankDataSource();
     if (!ds) return nil;
+    if (periodOut) {
+        @try { *periodOut = periodFromIndicatorList(ivarObjectNamed(ds, "indicatorList")); }
+        @catch (NSException *e) { *periodOut = -1; }
+    }
     NSArray *rows = collectIndustryFromModel(ds);
     if (!rows.count) return nil;
     NSUInteger fv = 0;
@@ -1986,95 +2004,86 @@ static NSArray *readIndustryRowsNow(int *filledOut) {
     return rows;
 }
 
-/* ---------- /cmd?op=refresh_industry ---------- */
+/* ---------- /cmd?op=refresh_industry ----------
+   v67：先记录原 tab 和原周期 → 点「行业」→ 周期复位到「当日实时」→ 等填满 → 切回原状态。
+   返回里带 period / period_name，避免再把别的周期数据当当日。 */
 static NSData *cmdRefreshIndustry(void) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:12.0];
     __block NSString *hitCls = nil;
-    __block NSString *beforeTab = nil;
-    __block BOOL switched = NO;
-    __block NSInteger origIdx = -1;
-    __block id segRef = nil;
-    __block NSArray *hint = nil;
-    __block NSArray *rows = nil;
-    __block int filled = 0;
-    __block BOOL restored = NO;
+    __block BOOL switched = NO, restored = NO;
+    __block NSInteger origTab = -1, origPeriod = -1;
+    __block id tabSeg = nil, perSeg = nil;
+    __block NSArray *hint = nil, *rows = nil;
+    __block int filled = 0, periodNow = -1;
 
     runOnMain(^{
         UIWindow *key = keyWindowNow();
         if (!key) return;
-        id seg = findMainTabSeg(key);
-        if (seg) {
-            segRef = seg;
-            @try { origIdx = [[seg valueForKey:@"selectedSegmentIndex"] integerValue]; }
+        tabSeg = findMainTabSeg(key);
+        if (tabSeg) {
+            @try { origTab = [[tabSeg valueForKey:@"selectedSegmentIndex"] integerValue]; }
             @catch (NSException *e) {}
+        }
+        perSeg = gPeriodSeg;
+        if (perSeg) {
+            @try { origPeriod = [[perSeg valueForKey:@"selectedSegmentIndex"] integerValue]; }
+            @catch (NSException *e) {}
+            @try {
+                [perSeg setValue:@(0) forKey:@"selectedSegmentIndex"];
+                if ([perSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
+                    [(UIControl *)perSeg sendActionsForControlEvents:UIControlEventValueChanged];
+            } @catch (NSException *e) {}
         }
         NSArray *hits = findViewsWithText(key, @"行业", 30);
         if (!hits.count) {
-            // 给点候选，方便排查
             NSMutableArray *cand = [NSMutableArray array];
-            NSArray *all = collectViewNodes(key, 4000, 30);
-            for (NSDictionary *n in all) {
-                NSString *t = n[@"text"];
-                if ([t containsString:@"行业"]) {
-                    [cand addObject:n];
-                    if (cand.count >= 12) break;
-                }
+            for (NSDictionary *n in collectViewNodes(key, 4000, 30)) {
+                if ([n[@"text"] containsString:@"行业"]) { [cand addObject:n]; if (cand.count >= 12) break; }
             }
             hint = cand;
             return;
         }
         UIView *pick = nil;
-        for (UIView *v in hits) {
-            if ([v isKindOfClass:[UIControl class]]) { pick = v; break; }
-        }
-        if (!pick) {
-            // 取最深的那个（叶子优先，避免命中导航栏标题）
-            NSUInteger bestDepth = 0;
-            for (UIView *v in hits) {
-                NSUInteger d = 0;
-                UIView *p = v;
-                while (p) { d++; p = p.superview; }
-                if (d >= bestDepth) { bestDepth = d; pick = v; }
-            }
-        }
-        if (pick) hitCls = NSStringFromClass([pick class]);
-        beforeTab = hitCls;
+        for (UIView *v in hits) if ([v isKindOfClass:[UIControl class]]) { pick = v; break; }
+        if (!pick) pick = hits.firstObject;
+        hitCls = NSStringFromClass([pick class]);
         switched = pick ? fireControl(pick) : NO;
     });
 
     if (!hitCls) {
-        return jsonResponse(@{ @"code": @(-10), @"msg": @"未找到『行业』控件",
-                               @"nodes_hint": hint ?: @[] });
+        return jsonResponse(@{ @"code": @(-10), @"msg": @"未找到『行业』控件", @"nodes_hint": hint ?: @[] });
     }
 
-    // 路线 A：切完先看模型层（若本来就在行业页，这里立刻就有）
     double waited = 0;
-    while (waited < 6.0) {
-        if ([deadline timeIntervalSinceNow] < 1.0) break;
+    while (waited < 10.0 && [deadline timeIntervalSinceNow] > 1.5) {
         __block NSArray *r = nil;
-        __block int f = 0;
-        runOnMain(^{ r = readIndustryRowsNow(&f); });
-        if (r && f >= 100) { rows = r; filled = f; break; }
-        if (r && !rows) { rows = r; filled = f; }
+        __block int f = 0, pn = -1;
+        runOnMain(^{ r = readIndustryRowsNow(&f, &pn); });
+        if (r && r.count) {
+            if (!rows) { rows = r; filled = f; periodNow = pn; }
+            if (pn == 0 && f >= 100) { rows = r; filled = f; periodNow = pn; break; }
+        }
         [NSThread sleepForTimeInterval:1.0];
         waited += 1.0;
     }
 
-    // 切回原 tab
-    if (segRef && origIdx >= 0) {
-        __block id s = segRef;
-        __block NSInteger oi = origIdx;
-        __block BOOL ok = NO;
-        runOnMain(^{
+    runOnMain(^{
+        if (perSeg && origPeriod >= 0) {
             @try {
-                [s setValue:@(oi) forKey:@"selectedSegmentIndex"];
-                if ([s respondsToSelector:@selector(sendActionsForControlEvents:)])
-                    [(UIControl *)s sendActionsForControlEvents:UIControlEventValueChanged];
-                ok = YES;
+                [perSeg setValue:@(origPeriod) forKey:@"selectedSegmentIndex"];
+                if ([perSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
+                    [(UIControl *)perSeg sendActionsForControlEvents:UIControlEventValueChanged];
             } @catch (NSException *e) {}
-        });
-        restored = ok;
-    }
+        }
+        if (tabSeg && origTab >= 0) {
+            @try {
+                [tabSeg setValue:@(origTab) forKey:@"selectedSegmentIndex"];
+                if ([tabSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
+                    [(UIControl *)tabSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                restored = YES;
+            } @catch (NSException *e) {}
+        }
+    });
 
     if (!rows) {
         return jsonResponse(@{ @"code": @(-11),
@@ -2084,10 +2093,11 @@ static NSData *cmdRefreshIndustry(void) {
 
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.dateFormat = @"HH:mm:ss";
-    NSString *t = [df stringFromDate:[NSDate date]];
-    return jsonResponse(@{ @"code": @0, @"time": t,
+    return jsonResponse(@{ @"code": @0, @"time": [df stringFromDate:[NSDate date]],
                            @"switched": @(switched), @"hit": hitCls ?: @"",
                            @"restored": @(restored),
+                           @"period": @(periodNow),
+                           @"period_name": (periodNow >= 0 && periodNow < 5) ? kPeriodNames[periodNow] : @"",
                            @"source": @"model",
                            @"count": @(rows.count), @"filled": @(filled),
                            @"rows": rows });
@@ -2394,7 +2404,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v66 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v67 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2738,9 +2748,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v66 周期按指标 ID 识别（389-403）+ /multi 固定 5 期");
+    wlog(LOG_MET, @"v67 周期按 ID 识别 + /cmd 固定返回当日实时");
 
-    wlog(LOG_MET, @"v66 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v67 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
