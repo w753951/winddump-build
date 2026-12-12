@@ -414,6 +414,60 @@ static void cacheCapsule(id view);
 /* ---------------- v24：定时自动扫描，不依赖用户点击 ---------------- */
 
 static NSMutableSet *gViewClasses = nil;
+static NSArray *gIndustryRows = nil;
+static NSString *gIndustryTime = nil;
+
+// 按 UILabel 的屏幕坐标重建表格行
+static NSArray *rebuildTable(id rankView) {
+    NSMutableArray *labels = [NSMutableArray array];
+    @try {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:rankView];
+        int guard = 0;
+        while (stack.count && guard++ < 6000) {
+            UIView *v = [stack lastObject];
+            [stack removeLastObject];
+            if ([v isKindOfClass:[UILabel class]]) {
+                UILabel *l = (UILabel *)v;
+                if (l.text.length) {
+                    CGRect r = [l convertRect:l.bounds toView:nil];
+                    [labels addObject:@{ @"x": @(r.origin.x), @"y": @(r.origin.y), @"t": l.text }];
+                }
+            }
+            for (UIView *s in v.subviews) [stack addObject:s];
+        }
+    } @catch (NSException *e) {}
+
+    if (labels.count == 0) return @[];
+
+    [labels sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"y"] compare:b[@"y"]];
+    }];
+
+    NSMutableArray *rows = [NSMutableArray array];
+    NSMutableArray *cur = nil;
+    double curY = -99999;
+    for (NSDictionary *d in labels) {
+        double y = [d[@"y"] doubleValue];
+        if (fabs(y - curY) > 8.0) {
+            if (cur) [rows addObject:cur];
+            cur = [NSMutableArray array];
+            curY = y;
+        }
+        [cur addObject:d];
+    }
+    if (cur) [rows addObject:cur];
+
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSArray *row in rows) {
+        NSArray *sorted = [row sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"x"] compare:b[@"x"]];
+        }];
+        NSMutableArray *texts = [NSMutableArray array];
+        for (NSDictionary *d in sorted) [texts addObject:d[@"t"]];
+        [out addObject:texts];
+    }
+    return out;
+}
 
 static void collectLabelTexts(UIView *v, NSMutableArray *out) {
     if (!v) return;
@@ -429,31 +483,26 @@ static void collectLabelTexts(UIView *v, NSMutableArray *out) {
 static NSString *readTableCellsDump(id rankView) {
     NSMutableString *out = [NSMutableString string];
     @try {
-        // 1. 递归找所有 UITableView，读 visibleCells
-        NSMutableArray *tables = [NSMutableArray array];
-        NSMutableArray *stack = [NSMutableArray arrayWithObject:rankView];
-        int guard = 0;
-        while (stack.count && guard++ < 5000) {
-            UIView *v = [stack lastObject];
-            [stack removeLastObject];
-            if ([v isKindOfClass:[UITableView class]]) [tables addObject:v];
-            for (UIView *s in v.subviews) [stack addObject:s];
+        NSArray *rows = rebuildTable(rankView);
+        [out appendFormat:@"重建 %lu 行\n\n", (unsigned long)rows.count];
+        for (NSArray *r in rows) {
+            [out appendFormat:@"%@\n", [r componentsJoinedByString:@" | "]];
         }
-        for (UITableView *tv in tables) {
-            NSArray *cells = [tv visibleCells];
-            [out appendFormat:@"\n=== %s  cells=%lu ===\n",
-                object_getClassName(tv), (unsigned long)cells.count];
-            for (id c in cells) {
-                NSMutableArray *texts = [NSMutableArray array];
-                collectLabelTexts((UIView *)c, texts);
-                [out appendFormat:@"%@\n", [texts componentsJoinedByString:@" | "]];
-            }
+        // 同时缓存为 JSON
+        if (rows.count) {
+            NSDateFormatter *df = [[NSDateFormatter alloc] init];
+            df.dateFormat = @"HH:mm:ss";
+            [gLock lock];
+            gIndustryRows = rows;
+            gIndustryTime = [df stringFromDate:[NSDate date]];
+            [gLock unlock];
+            @try {
+                NSData *jd = [NSJSONSerialization dataWithJSONObject:
+                              @{ @"time": gIndustryTime ?: @"", @"rows": rows }
+                                                              options:NSJSONWritingPrettyPrinted error:nil];
+                if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry.json"] atomically:YES];
+            } @catch (NSException *e) {}
         }
-        // 2. 兜底：整棵视图树里所有 UILabel 文本
-        NSMutableArray *all = [NSMutableArray array];
-        collectLabelTexts((UIView *)rankView, all);
-        [out appendFormat:@"\n=== 全部 UILabel (%lu) ===\n%@\n",
-            (unsigned long)all.count, [all componentsJoinedByString:@" | "]];
     } @catch (NSException *e) {}
     return out;
 }
@@ -1001,20 +1050,15 @@ static NSData *handlePath(NSString *path) {
 
     if ([p isEqualToString:@"/industry"]) {
         [gLock lock];
-        NSString *d = gCapsuleDump;
-        NSDictionary *dict = gCapsuleDict;
-        NSString *t = gCapsuleTime;
+        NSArray *rows = gIndustryRows;
+        NSString *t = gIndustryTime;
         [gLock unlock];
-        if (!d) {
+        if (!rows) {
             return jsonResponse(@{ @"code": @(-4),
-                                   @"msg": @"还没有行业/概念板块数据。请切到「行业」或「概念」tab 并等榜单加载。" });
+                                   @"msg": @"还没有行业榜单数据。请切到「行业」tab 并等表格渲染出来。" });
         }
-        NSMutableDictionary *out = [NSMutableDictionary dictionary];
-        out[@"code"] = @0;
-        out[@"time"] = t ?: @"";
-        if (dict) out[@"count"] = @([dict count]);
-        out[@"raw"] = d;
-        return jsonResponse(out);
+        return jsonResponse(@{ @"code": @0, @"time": t ?: @"",
+                               @"count": @(rows.count), @"rows": rows });
     }
 
     if ([p isEqualToString:@"/curve"]) {
