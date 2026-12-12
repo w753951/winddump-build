@@ -425,23 +425,46 @@ static NSMutableDictionary *gScanRowsDict = nil;   // 行首文本 -> 整行
 static int gScanPass = 0;
 static time_t gLastScanTick = 0;
 
-// 找出榜单里内容最长的 UITableView（可滚动的那张）
-static UITableView *findMainTable(id rankView) {
-    NSMutableArray *tables = [NSMutableArray array];
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:rankView];
+// 收集所有 UITableView
+static void collectTables(id root, NSMutableArray *out) {
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
     int guard = 0;
     while (stack.count && guard++ < 6000) {
         UIView *v = [stack lastObject];
         [stack removeLastObject];
-        if ([v isKindOfClass:[UITableView class]]) [tables addObject:v];
+        if ([v isKindOfClass:[UITableView class]]) [out addObject:v];
         for (UIView *s in v.subviews) [stack addObject:s];
     }
-    UITableView *best = nil;
-    CGFloat maxH = 0;
-    for (UITableView *tv in tables) {
-        if (tv.contentSize.height > maxH) { maxH = tv.contentSize.height; best = tv; }
-    }
-    return best;
+}
+
+static NSInteger gCurRow = 0;
+
+// 用 scrollToRowAtIndexPath 滚动（比 setContentOffset 可靠，会触发 cell 复用）
+static BOOL scrollStep(id rankView) {
+    @try {
+        NSMutableArray *tables = [NSMutableArray array];
+        collectTables(rankView, tables);
+        if (tables.count == 0) return NO;
+
+        NSInteger maxRows = 0;
+        for (UITableView *tv in tables) {
+            NSInteger r = [tv numberOfRowsInSection:0];
+            if (r > maxRows) maxRows = r;
+        }
+        if (maxRows <= 0) return NO;
+
+        gCurRow += 8;
+        if (gCurRow >= maxRows) { gCurRow = 0; gScanPass++; }
+
+        for (UITableView *tv in tables) {
+            NSInteger r = [tv numberOfRowsInSection:0];
+            if (r <= 0) continue;
+            NSInteger target = MIN(gCurRow, r - 1);
+            [tv scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:target inSection:0]
+                        atScrollPosition:UITableViewScrollPositionTop animated:NO];
+        }
+        return YES;
+    } @catch (NSException *e) { return NO; }
 }
 
 // 一行文本采集并合并（按首列去重）
@@ -459,25 +482,6 @@ static void collectCurrentScreen(id rankView) {
 }
 
 // 每次调用滚动一小步
-static BOOL scrollStep(id rankView) {
-    @try {
-        UITableView *tv = findMainTable(rankView);
-        if (!tv) return NO;
-        CGFloat h = tv.bounds.size.height;
-        CGFloat maxOffset = MAX(0.0, tv.contentSize.height - h);
-        if (maxOffset <= 1.0) return NO;
-
-        gScrollY += h * 0.85;
-        if (gScrollY > maxOffset + 5.0) {
-            gScrollY = 0;          // 回到顶部，一轮结束
-            gScanPass++;
-        }
-        CGFloat target = MIN(gScrollY, maxOffset);
-        [tv setContentOffset:CGPointMake(0, target) animated:NO];
-        return YES;
-    } @catch (NSException *e) { return NO; }
-}
-
 // 把累积结果输出
 static void flushScanResults(void) {
     @try {
@@ -509,7 +513,8 @@ static void flushScanResults(void) {
 
 // 按 UILabel 的屏幕坐标重建表格行
 static NSArray *rebuildTable(id rankView) {
-    NSMutableArray *labels = [NSMutableArray array];
+    NSMutableArray *lefts  = [NSMutableArray array];   // 名称列（x 小）
+    NSMutableArray *rights = [NSMutableArray array];   // 数值列（x 大）
     @try {
         NSMutableArray *stack = [NSMutableArray arrayWithObject:rankView];
         int guard = 0;
@@ -520,41 +525,43 @@ static NSArray *rebuildTable(id rankView) {
                 UILabel *l = (UILabel *)v;
                 if (l.text.length) {
                     CGRect r = [l convertRect:l.bounds toView:nil];
-                    [labels addObject:@{ @"x": @(r.origin.x), @"y": @(r.origin.y), @"t": l.text }];
+                    NSDictionary *d = @{ @"x": @(r.origin.x), @"y": @(r.origin.y), @"t": l.text };
+                    if (r.origin.x < 200.0) [lefts addObject:d];
+                    else [rights addObject:d];
                 }
             }
             for (UIView *s in v.subviews) [stack addObject:s];
         }
     } @catch (NSException *e) {}
 
-    if (labels.count == 0) return @[];
+    if (lefts.count == 0 && rights.count == 0) return @[];
 
-    [labels sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+    NSComparator byY = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"y"] compare:b[@"y"]];
-    }];
+    };
+    [lefts sortUsingComparator:byY];
+    [rights sortUsingComparator:byY];
 
-    NSMutableArray *rows = [NSMutableArray array];
-    NSMutableArray *cur = nil;
-    double curY = -99999;
-    for (NSDictionary *d in labels) {
-        double y = [d[@"y"] doubleValue];
-        if (fabs(y - curY) > 8.0) {
-            if (cur) [rows addObject:cur];
-            cur = [NSMutableArray array];
-            curY = y;
-        }
-        [cur addObject:d];
+    // 左列：每 2 个 label 一组（名称 + 代码）
+    NSMutableArray *leftRows = [NSMutableArray array];
+    for (NSUInteger i = 0; i + 1 < lefts.count; i += 2) {
+        [leftRows addObject:@[lefts[i][@"t"], lefts[i + 1][@"t"]]];
     }
-    if (cur) [rows addObject:cur];
+    // 右列：每 5 个 label 一组（净流入额/率/天数/涨幅/成交额）
+    NSMutableArray *rightRows = [NSMutableArray array];
+    for (NSUInteger i = 0; i + 4 < rights.count; i += 5) {
+        [rightRows addObject:@[rights[i][@"t"], rights[i + 1][@"t"], rights[i + 2][@"t"],
+                              rights[i + 3][@"t"], rights[i + 4][@"t"]]];
+    }
 
+    // 左右按索引配对
     NSMutableArray *out = [NSMutableArray array];
-    for (NSArray *row in rows) {
-        NSArray *sorted = [row sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            return [a[@"x"] compare:b[@"x"]];
-        }];
-        NSMutableArray *texts = [NSMutableArray array];
-        for (NSDictionary *d in sorted) [texts addObject:d[@"t"]];
-        [out addObject:texts];
+    NSUInteger n = MAX(leftRows.count, rightRows.count);
+    for (NSUInteger i = 0; i < n; i++) {
+        NSMutableArray *row = [NSMutableArray array];
+        if (i < leftRows.count)  [row addObjectsFromArray:leftRows[i]];
+        if (i < rightRows.count) [row addObjectsFromArray:rightRows[i]];
+        [out addObject:row];
     }
     return out;
 }
