@@ -448,8 +448,10 @@ static BOOL scrollStep(id rankView) {
 
         NSInteger maxRows = 0;
         for (UITableView *tv in tables) {
-            NSInteger r = [tv numberOfRowsInSection:0];
-            if (r > maxRows) maxRows = r;
+            NSInteger total = 0;
+            NSInteger secs = [tv numberOfSections];
+            for (NSInteger s = 0; s < secs; s++) total += [tv numberOfRowsInSection:s];
+            if (total > maxRows) maxRows = total;
         }
         if (maxRows <= 0) return NO;
 
@@ -457,10 +459,19 @@ static BOOL scrollStep(id rankView) {
         if (gCurRow >= maxRows) { gCurRow = 0; gScanPass++; }
 
         for (UITableView *tv in tables) {
-            NSInteger r = [tv numberOfRowsInSection:0];
-            if (r <= 0) continue;
-            NSInteger target = MIN(gCurRow, r - 1);
-            [tv scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:target inSection:0]
+            NSInteger secs = [tv numberOfSections];
+            NSInteger total = 0;
+            for (NSInteger s = 0; s < secs; s++) total += [tv numberOfRowsInSection:s];
+            if (total <= 0) continue;
+            NSInteger target = MIN(gCurRow, total - 1);
+            // 换算到 section/row
+            NSInteger acc = 0, ts = 0, tr = 0;
+            for (NSInteger s = 0; s < secs; s++) {
+                NSInteger rs = [tv numberOfRowsInSection:s];
+                if (acc + rs > target) { ts = s; tr = target - acc; break; }
+                acc += rs;
+            }
+            [tv scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:tr inSection:ts]
                         atScrollPosition:UITableViewScrollPositionTop animated:NO];
         }
         return YES;
@@ -526,7 +537,7 @@ static NSArray *rebuildTable(id rankView) {
                 if (l.text.length) {
                     CGRect r = [l convertRect:l.bounds toView:nil];
                     NSDictionary *d = @{ @"x": @(r.origin.x), @"y": @(r.origin.y), @"t": l.text };
-                    if (r.origin.x < 200.0) [lefts addObject:d];
+                    if (r.origin.x < 172.0) [lefts addObject:d];
                     else [rights addObject:d];
                 }
             }
@@ -542,10 +553,16 @@ static NSArray *rebuildTable(id rankView) {
     [lefts sortUsingComparator:byY];
     [rights sortUsingComparator:byY];
 
-    // 左列：每 2 个 label 一组（名称 + 代码）
+    // 左列：先剔除表头「行业名称」，再每 2 个 label 一组（名称 + 代码）
+    NSMutableArray *leftsClean = [NSMutableArray array];
+    for (NSDictionary *d in lefts) {
+        NSString *t = d[@"t"];
+        if ([t isEqualToString:@"行业名称"]) continue;
+        [leftsClean addObject:d];
+    }
     NSMutableArray *leftRows = [NSMutableArray array];
-    for (NSUInteger i = 0; i + 1 < lefts.count; i += 2) {
-        [leftRows addObject:@[lefts[i][@"t"], lefts[i + 1][@"t"]]];
+    for (NSUInteger i = 0; i + 1 < leftsClean.count; i += 2) {
+        [leftRows addObject:@[leftsClean[i][@"t"], leftsClean[i + 1][@"t"]]];
     }
     // 右列：每 5 个 label 一组（净流入额/率/天数/涨幅/成交额）
     NSMutableArray *rightRows = [NSMutableArray array];
