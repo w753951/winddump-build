@@ -648,6 +648,14 @@ static void publishIndustryModel(NSArray *rows) {
         }
         if (!clean.count) return;
 
+        // v55：滚动补全进度（cellDict 只在行被渲染后才填，所以要滚着看它涨）
+        static int lastClean = -1;
+        if ((int)clean.count != lastClean) {
+            wlog(LOG_CURVE, @"[MODEL] unit=%lu 有值=%lu",
+                 (unsigned long)rows.count, (unsigned long)clean.count);
+            lastClean = (int)clean.count;
+        }
+
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss";
         NSString *t = [df stringFromDate:[NSDate date]];
@@ -708,7 +716,7 @@ static BOOL scrollStep(id rankView) {
         }
         if (maxRows <= 0) return NO;
 
-        gCurRow += 4;   // v40：每次只滚 4 行
+        gCurRow += 6;   // v55：每步滚 6 行，124 行约 21 步 ≈ 32 秒走完一轮
         if (gCurRow >= maxRows) { gCurRow = 0; gScanPass++; }
 
         for (UITableView *tv in tables) {
@@ -757,6 +765,8 @@ static void collectCurrentScreen(id rankView) {
 // 把累积结果输出
 static void flushScanResults(void) {
     @try {
+        // v55：模型层已经接管数据源，读屏结果不再覆盖（否则会把 124 行冲成 14 行）
+        if (gModelRowCount > 0) return;
         if (!gScanRowsDict || gScanRowsDict.count == 0) return;
         NSArray *keys = [[gScanRowsDict allKeys] sortedArrayUsingSelector:@selector(compare:)];
         NSMutableArray *all = [NSMutableArray array];
@@ -1659,7 +1669,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v54 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v55 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -1833,7 +1843,7 @@ static void installHooks(void) {
             tick++;
             if (!gRankView) return;
             collectCurrentScreen((id)gRankView);
-            if (NO) {  // v47：完全停止自动滚动，先验证刷新能否把模型层填上
+            if (tick % 3 == 0) {  // v55：恢复滚动，1.5s 一步——只有渲染过的行 cellDict 才有值
                 scrollStep((id)gRankView);
             }
             if (tick % 10 == 0) {         // 5s 输出一次
@@ -1939,8 +1949,8 @@ static void installHooks(void) {
                         @try {
                             NSArray *mrows = collectIndustryFromModel(ds);
                             if (mrows.count) {
-                                if (gModelRowCount != (int)mrows.count) {
-                                    wlog(LOG_CURVE, @"[MODEL] 模型层行业榜 count=%lu",
+                                if (gModelRowCount == 0) {
+                                    wlog(LOG_CURVE, @"[MODEL] 首次命中，unit 数=%lu",
                                          (unsigned long)mrows.count);
                                     NSArray *first = mrows.firstObject;
                                     if (first) wlog(LOG_CURVE, @"[MODEL] 首行 = %@",
@@ -1956,9 +1966,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v40 滚动采集已启动（2.5s/步，步长 4 行）");
+    wlog(LOG_MET, @"v55 滚动采集已启动（1.5s/步，步长 6 行，124 行约 32s 一轮）");
 
-    wlog(LOG_MET, @"v54 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v55 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
