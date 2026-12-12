@@ -425,6 +425,22 @@ static void scanViewTreeAuto(UIView *v, int depth) {
         else if (strcmp(cn, "IndustryAndConceptCapsuleView") == 0) {
             cacheCapsule((id)v);
         }
+        // 榜单视图：定期 dump 一次结构，找数据字段
+        else if (strcmp(cn, "CapitalFlowWidgetView") == 0 ||
+                 strcmp(cn, "RankListDetailsView") == 0) {
+            static time_t lastDump = 0;
+            time_t now = time(NULL);
+            if (now - lastDump > 45) {
+                lastDump = now;
+                NSString *d = dumpObjectFull((id)v);
+                wlog(LOG_CURVE, @"\n[LIST-DUMP %s]\n%@", cn, d);
+                @try {
+                    [d writeToFile:[OUT_DIR stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"list_%s.txt", cn]]
+                       atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                } @catch (NSException *e) {}
+            }
+        }
         for (UIView *sub in v.subviews) scanViewTreeAuto(sub, depth + 1);
     } @catch (NSException *e) {}
 }
