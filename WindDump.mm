@@ -680,6 +680,23 @@ static NSArray *collectIndustryFromModel(id ds) {
 
 // 模型层结果落盘 + 覆盖 /industry 数据源（v59：按周期隔离累积）
 // gProbeIds 在 collectIndustryFromModel 之前已定义（v61 前置声明处）
+
+/* v66：周期只认指标 ID，不认 UI 索引
+   389/390/391=当日  392/393/394=5日  395/396/397=10日  398/399/400=20日  401/402/403=60日 */
+static NSString *const kPeriodNames[5] = { @"当日实时", @"5日", @"10日", @"20日", @"60日" };
+
+static int periodFromIndicatorList(id indList) {
+    if (![indList isKindOfClass:[NSArray class]]) return -1;
+    for (id v in (NSArray *)indList) {
+        int n = [stringOfAny(v) intValue];
+        if (n == 389 || n == 390 || n == 391) return 0;
+        if (n == 392 || n == 393 || n == 394) return 1;
+        if (n == 395 || n == 396 || n == 397) return 2;
+        if (n == 398 || n == 399 || n == 400) return 3;
+        if (n == 401 || n == 402 || n == 403) return 4;
+    }
+    return -1;
+}
 static NSMutableDictionary *gAccumByPeriod = nil;   // @(period) -> {code: row}
 
 static void ensureProbeIds(void) {
@@ -693,32 +710,38 @@ static NSMutableArray      *gPeriodNames = nil;     // [周期名]，从分段�
 
 static void writeIndustryMulti(void) {
     @try {
-        if (!gPeriodRows || !gPeriodRows.count) return;
+        if (!gPeriodRows) return;
         NSMutableArray *periods = [NSMutableArray array];
-        NSArray *keys = [[gPeriodRows allKeys] sortedArrayUsingSelector:@selector(compare:)];
-        for (NSNumber *k in keys) {
-            NSArray *rows = gPeriodRows[k];
-            int idx = [k intValue];
-            NSString *nm = (gPeriodNames && (NSUInteger)idx < gPeriodNames.count)
-                         ? gPeriodNames[idx]
-                         : [NSString stringWithFormat:@"period%d", idx];
+        int ready = 0;
+        for (int i = 0; i < 5; i++) {
+            NSArray *rows = gPeriodRows[@(i)];
+            if (!rows) rows = @[];
             NSUInteger filled = 0;
             for (NSArray *r in rows) {
-                BOOL hv = NO;
-                for (NSUInteger i = 3; i < r.count; i++) if (stringOfAny(r[i]).length) { hv = YES; break; }
-                if (hv) filled++;
+                if (![r isKindOfClass:[NSArray class]]) continue;
+                for (NSUInteger k = 3; k < r.count; k++)
+                    if (stringOfAny(r[k]).length) { filled++; break; }
             }
-            [periods addObject:@{ @"index": @(idx), @"name": nm ?: @"",
-                                  @"count": @(rows.count), @"filled": @(filled), @"rows": rows }];
+            if (rows.count >= 100 && filled >= 100) ready++;
+            [periods addObject:@{ @"index": @(i), @"name": kPeriodNames[i],
+                                  @"count": @(rows.count), @"filled": @(filled),
+                                  @"rows": rows }];
         }
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss";
         NSData *jd = [NSJSONSerialization dataWithJSONObject:
                       @{ @"time": [df stringFromDate:[NSDate date]],
-                         @"source": @"model", @"periods": periods }
+                         @"source": @"model",
+                         @"scheme": @"indicator-id",
+                         @"ready": @(ready >= 5),
+                         @"periods": periods }
                                                     options:NSJSONWritingPrettyPrinted error:nil];
         if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_multi.json"] atomically:YES];
-        wlog(LOG_CURVE, @"[MULTI] 已写 industry_multi.json，周期数=%lu", (unsigned long)periods.count);
+        static int lastReady = -1;
+        if (ready != lastReady) {
+            wlog(LOG_CURVE, @"[MULTI] 周期就绪 %d/5", ready);
+            lastReady = ready;
+        }
     } @catch (NSException *e) {}
 }
 
@@ -916,7 +939,7 @@ static void dumpIvarNames(const char *clsName) {
 static void drivePeriodSweep(void) {
     @try {
         if (!gPeriodSeg || gPeriodDone) return;
-        if (gPeriodStep >= 15) {
+        if (gPeriodStep >= 10) {
             gPeriodDone = YES;
             // 扫描结束，切回「当日实时」，别把用户界面留在别的周期上
             @try {
@@ -928,7 +951,7 @@ static void drivePeriodSweep(void) {
             writeIndustryMulti();
             return;
         }
-        int target = gPeriodStep / 3;
+        int target = gPeriodStep / 2;
         int cur = 0;
         @try { cur = [[gPeriodSeg valueForKey:@"selectedSegmentIndex"] intValue]; } @catch (NSException *e) { return; }
         if (cur != target) {
@@ -2164,6 +2187,12 @@ static NSData *handlePath(NSString *path) {
                 tabName = [parts[1] stringByRemovingPercentEncoding] ?: parts[1];
         }
         if ([op isEqualToString:@"refresh_industry"]) return cmdRefreshIndustry();
+        if ([op isEqualToString:@"refresh_multi"]) {
+            gPeriodStep = 0;
+            gPeriodDone = NO;
+            return jsonResponse(@{ @"code": @0, @"accepted": @(YES), @"eta": @(100),
+                                   @"msg": @"已开始轮扫 5 个周期，约 100 秒后 /multi 返回完整数据" });
+        }
         if ([op isEqualToString:@"switch_tab"]) return cmdSwitchTab(tabName);
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab" });
     }
@@ -2365,7 +2394,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v65 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v66 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2661,11 +2690,13 @@ static void installHooks(void) {
                                     if (first) wlog(LOG_CURVE, @"[MODEL] 首行 = %@",
                                                     [first componentsJoinedByString:@" | "]);
                                 }
-                                int curP = 0;
-                                if (gPeriodSeg) {
+                                // v66：周期以 indicatorList 的指标 ID 为准，UI 索引只做兜底
+                                int curP = periodFromIndicatorList(ivarObjectNamed(ds, "indicatorList"));
+                                if (curP < 0 && gPeriodSeg) {
                                     @try { curP = [[gPeriodSeg valueForKey:@"selectedSegmentIndex"] intValue]; }
                                     @catch (NSException *e) {}
                                 }
+                                if (curP < 0) curP = 0;
                                 static NSString *lastDesc = nil;
                                 NSMutableString *indStr = [NSMutableString string];
                                 id il = ivarObjectNamed(ds, "indicatorList");
@@ -2699,16 +2730,17 @@ static void installHooks(void) {
 
                     // v58：扫一次分段控件，找周期入口
                     static int segTick = 0;
-                    if (segTick++ < 2) dumpSegments();
+                    if (!gPeriodSeg || segTick < 2) { if (segTick < 20) dumpSegments(); }
+                    segTick++;
                     // v59：找到周期控件后自动 5 个周期轮扫
                     drivePeriodSweep();
                 } @catch (NSException *e) {}
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v65 周期轮扫 + /multi + /ui + /cmd（程序化刷新行业榜）");
+    wlog(LOG_MET, @"v66 周期按指标 ID 识别（389-403）+ /multi 固定 5 期");
 
-    wlog(LOG_MET, @"v65 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v66 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
