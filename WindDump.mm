@@ -447,6 +447,7 @@ static NSString *gIndustryTime = nil;
 // 自动滚动采集用的状态
 static UIView *gRankView = nil;
 static NSArray *rebuildTable(id rankView);   // 前置声明
+static void dumpClassMethods(const char *name);
 static CGFloat gScrollY = 0;
 static NSMutableDictionary *gScanRowsDict = nil;   // 行首文本 -> 整行
 static int gScanPass = 0;
