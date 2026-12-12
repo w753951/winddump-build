@@ -64,7 +64,11 @@ static void wlog(NSString *file, NSString *fmt, ...) {
 
 /* ---------------- ivar 读取（严格按类型，绝不解引用非对象） ---------------- */
 
-static NSString *ivarValue(id obj, Ivar iv) {
+static NSString *dumpObjectFullD(id obj, int depth);
+
+#define MAX_DEPTH 4
+
+static NSString *ivarValue(id obj, Ivar iv, int depth) {
     const char *t = ivar_getTypeEncoding(iv);
     if (!t || !t[0]) return @"?";
     ptrdiff_t off = ivar_getOffset(iv);
@@ -75,8 +79,23 @@ static NSString *ivarValue(id obj, Ivar iv) {
                 void *raw = *(void **)(base + off);
                 if (!raw) return @"nil";
                 id v = (__bridge id)raw;
+                // 数组/字典：递归展开前几项，这是拿数值的关键
+                if (depth < MAX_DEPTH && [v isKindOfClass:[NSArray class]]) {
+                    NSArray *a = (NSArray *)v;
+                    NSMutableString *s = [NSMutableString stringWithFormat:@"Array(%lu)", (unsigned long)a.count];
+                    NSUInteger n = a.count < 3 ? a.count : 3;
+                    for (NSUInteger i = 0; i < n; i++) {
+                        @try { [s appendFormat:@"\n    [%lu] %@", (unsigned long)i, dumpObjectFullD(a[i], depth + 1)]; }
+                        @catch (NSException *e) {}
+                    }
+                    if (a.count > n) [s appendFormat:@"\n    …(共 %lu 项)", (unsigned long)a.count];
+                    return s;
+                }
+                if (depth < MAX_DEPTH && [v isKindOfClass:[NSDictionary class]]) {
+                    return [NSString stringWithFormat:@"Dict(%lu) %@", (unsigned long)[(NSDictionary *)v count], [v description]];
+                }
                 NSString *d = [v description];
-                if (d.length > 3000) d = [[d substringToIndex:3000] stringByAppendingString:@"…"];
+                if (d.length > 2000) d = [[d substringToIndex:2000] stringByAppendingString:@"…"];
                 return d ? d : @"(空)";
             }
             case 'i': return [NSString stringWithFormat:@"%d", *(int *)(base + off)];
@@ -99,20 +118,21 @@ static NSString *ivarValue(id obj, Ivar iv) {
     } @catch (NSException *e) { return @"(异常)"; }
 }
 
-static NSString *dumpObjectFull(id obj) {
+static NSString *dumpObjectFullD(id obj, int depth) {
     if (!obj) return @"(nil)";
     @try {
         NSMutableString *s = [NSMutableString stringWithFormat:@"<%s %p>\n",
                               object_getClassName(obj), (__bridge void *)obj];
         Class c = object_getClass(obj);
-        int depth = 0;
-        while (c && c != [NSObject class] && depth++ < 5) {
+        int lvl = 0;
+        while (c && c != [NSObject class] && lvl++ < 5) {
             unsigned int n = 0;
             Ivar *ivs = class_copyIvarList(c, &n);
             for (unsigned int i = 0; i < n; i++) {
                 @try {
                     [s appendFormat:@"  %-22s %-14s = %@\n",
-                     ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]), ivarValue(obj, ivs[i])];
+                     ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]),
+                     ivarValue(obj, ivs[i], depth)];
                 } @catch (NSException *e) {}
             }
             if (ivs) free(ivs);
@@ -121,6 +141,8 @@ static NSString *dumpObjectFull(id obj) {
         return s;
     } @catch (NSException *e) { return @"(dump异常)"; }
 }
+
+static NSString *dumpObjectFull(id obj) { return dumpObjectFullD(obj, 0); }
 
 /* ---------------- hook 实现：全部按实测签名 ---------------- */
 
