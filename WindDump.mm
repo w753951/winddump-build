@@ -677,6 +677,20 @@ static void scanViewTreeAuto(UIView *v, int depth) {
         else if (strcmp(cn, "IndustryAndConceptCapsuleView") == 0) {
             cacheCapsule((id)v);
         }
+        // v41：MultipleTableView 自己就是 dataSource，数据可能在它身上
+        else if (strcmp(cn, "MultipleTableView") == 0) {
+            static time_t lastMTV = 0;
+            time_t now = time(NULL);
+            if (now - lastMTV > 20) {
+                lastMTV = now;
+                NSString *d = dumpObjectFull((id)v);
+                wlog(LOG_CURVE, @"\n[MTV-DUMP]\n%@", d);
+                @try {
+                    [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"mtv.txt"]
+                       atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                } @catch (NSException *e) {}
+            }
+        }
         // 榜单视图：定期 dump 一次结构，找数据字段
         else if (strcmp(cn, "CapitalFlowWidgetView") == 0 ||
                  strcmp(cn, "RankListDetailsView") == 0) {
