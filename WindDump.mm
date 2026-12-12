@@ -408,6 +408,49 @@ static id h25(id s, SEL c, long long idx) {
     return r;
 }
 
+/* ---------------- v15：MoneyFlowViewController 的 chartView ---------------- */
+
+static IMP o33=NULL,o34=NULL,o35=NULL;
+
+static void h33(id s, SEL c, id v) {
+    @try {
+        wlog(LOG_CURVE, @"\n########## [MFVC] setChartView: %s ##########\n%@",
+             v ? object_getClassName(v) : "nil", dumpObjectFull(v));
+        @try {
+            [dumpObjectFull(v) writeToFile:[OUT_DIR stringByAppendingPathComponent:@"chart.txt"]
+                               atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o33) ((void (*)(id, SEL, id))o33)(s, c, v);
+}
+
+static void h34(id s, SEL c) {
+    @try {
+        wlog(LOG_CURVE, @"\n########## [MFVC] viewDidLoad ##########");
+        id cv = nil, mfv = nil;
+        @try { cv = [s valueForKey:@"chartView"]; } @catch (NSException *e) {}
+        @try { mfv = [s valueForKey:@"moneyFlowView"]; } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"  chartView     = %s\n  moneyFlowView = %s",
+             cv ? object_getClassName(cv) : "nil",
+             mfv ? object_getClassName(mfv) : "nil");
+        @try {
+            [dumpObjectFull(cv) writeToFile:[OUT_DIR stringByAppendingPathComponent:@"chart.txt"]
+                                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o34) ((void (*)(id, SEL))o34)(s, c);
+}
+
+static void h35(id s, SEL c, id a1) {
+    @try {
+        wlog(LOG_CURVE, @"\n########## [MFVC] onHeadClick ##########\n%@", dumpObjectFull(a1));
+        id cv = nil;
+        @try { cv = [s valueForKey:@"chartView"]; } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"  chartView = %s", cv ? object_getClassName(cv) : "nil");
+    } @catch (NSException *e) {}
+    if (o35) ((void (*)(id, SEL, id))o35)(s, c, a1);
+}
+
 /* ---------------- v14：FundTrendLineView 才是曲线 ------------------ */
 
 static IMP o29=NULL,o30=NULL,o31=NULL,o32=NULL;
@@ -821,6 +864,16 @@ static void installHooks(void) {
         o32 = swz(ftlv, "setWindcode:", (IMP)h32);
         wlog(LOG_MET, @"v14 FTLV: items=%d req=%d recv=%d code=%d",
              o29!=NULL, o30!=NULL, o31!=NULL, o32!=NULL);
+    }
+
+    // v15：MoneyFlowViewController 的 chartView
+    Class mfvc = objc_getClass("MoneyFlowViewController");
+    if (mfvc) {
+        o33 = swz(mfvc, "setChartView:", (IMP)h33);
+        o34 = swz(mfvc, "viewDidLoad", (IMP)h34);
+        o35 = swz(mfvc, "onHeadClick:", (IMP)h35);
+        wlog(LOG_MET, @"v15 MFVC: set=%d didLoad=%d head=%d",
+             o33!=NULL, o34!=NULL, o35!=NULL);
     }
 
     // 起 HTTP 线程
