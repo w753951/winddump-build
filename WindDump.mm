@@ -58,6 +58,7 @@ static void wlog(NSString *file, NSString *fmt, ...) {
     @try {
         va_list ap; va_start(ap, fmt);
         NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+        if (body.length > 2500) body = [[body substringToIndex:2500] stringByAppendingString:@"...(截断)"];   // v49
         va_end(ap);
         NSString *path = [OUT_DIR stringByAppendingPathComponent:file];
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
@@ -140,6 +141,11 @@ static NSString *dumpObjectFullD(id obj, int depth) {
             }
             if (ivs) free(ivs);
             c = class_getSuperclass(c);
+            // v49：限制长度，避免日志爆炸拖死 App
+            if (s.length > 3000) {
+                [s appendString:@"  ...(截断)"];
+                break;
+            }
         }
         return s;
     } @catch (NSException *e) { return @"(dump异常)"; }
@@ -623,7 +629,7 @@ static NSArray *rebuildTable(id rankView) {
         // 输出原始坐标，便于诊断
         static time_t lastDbg = 0;
         time_t now = time(NULL);
-        if (now - lastDbg > 10 && debug.count > 0) {
+        if (NO && now - lastDbg > 10 && debug.count > 0) {   // v49：关闭 label 调试输出
             lastDbg = now;
             NSMutableString *s = [NSMutableString stringWithFormat:
                 @"labels=%lu  lefts=%lu  rights=%lu\n",
