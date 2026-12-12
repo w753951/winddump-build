@@ -1668,6 +1668,22 @@ static void installHooks(void) {
                                 id ds = nil;
                                 @try { ds = [vc valueForKey:@"rankListDataSource"]; } @catch (NSException *e) {}
                                 wlog(LOG_CURVE, @"[REFRESH] dataSource = %@", dumpObjectFull(ds));
+                                // v48：unitModelByCodeDict 里就是每个行业的数据
+                                @try {
+                                    id dict = [ds valueForKey:@"unitModelByCodeDict"];
+                                    if (dict && [dict count] > 0) {
+                                        wlog(LOG_CURVE, @"[UNIT] unitModelByCodeDict count=%lu",
+                                             (unsigned long)[dict count]);
+                                        NSString *fk = [[dict allKeys] firstObject];
+                                        id unit = dict[fk];
+                                        NSString *ud = dumpObjectFull(unit);
+                                        wlog(LOG_CURVE, @"[UNIT] unit[%@] = %@", fk, ud);
+                                        @try {
+                                            [ud writeToFile:[OUT_DIR stringByAppendingPathComponent:@"unit.txt"]
+                                                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                                        } @catch (NSException *e) {}
+                                    }
+                                } @catch (NSException *e) {}
                             } @catch (NSException *e) {}
                         });
                     }
