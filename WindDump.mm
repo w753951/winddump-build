@@ -553,11 +553,23 @@ static NSArray *rebuildTable(id rankView) {
             NSMutableString *s = [NSMutableString stringWithFormat:
                 @"labels=%lu  lefts=%lu  rights=%lu\n",
                 (unsigned long)debug.count, (unsigned long)lefts.count, (unsigned long)rights.count];
+            [s appendString:@"-- lefts (x<172) --\n"];
             int n = 0;
-            for (NSDictionary *d in debug) {
-                if (n++ > 50) break;
-                [s appendFormat:@"  x=%7.1f y=%7.1f  %@\n",
+            for (NSDictionary *d in lefts) {
+                if (n++ > 12) break;
+                [s appendFormat:@"  x=%6.1f y=%7.1f  %@\n",
                  [d[@"x"] doubleValue], [d[@"y"] doubleValue], d[@"t"]];
+            }
+            [s appendString:@"-- tableView 状态 --\n"];
+            NSMutableArray *tabs = [NSMutableArray array];
+            collectTables(rankView, tabs);
+            for (UITableView *tv in tabs) {
+                [s appendFormat:@"  %s sections=%ld rows0=%ld rowsAll=%ld contentH=%.0f offsetY=%.0f boundsH=%.0f\n",
+                 object_getClassName(tv),
+                 (long)[tv numberOfSections],
+                 (long)[tv numberOfRowsInSection:0],
+                 (long)[tv numberOfRowsInSection:(tv.numberOfSections > 0 ? tv.numberOfSections - 1 : 0)],
+                 tv.contentSize.height, tv.contentOffset.y, tv.bounds.size.height];
             }
             wlog(LOG_CURVE, @"\n[LABELS]\n%@", s);
             @try {
