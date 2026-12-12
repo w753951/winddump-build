@@ -1682,8 +1682,17 @@ static void installHooks(void) {
                                              (unsigned long)[dict count]);
                                         NSString *fk = [[dict allKeys] firstObject];
                                         id unit = dict[fk];
-                                        NSString *ud = dumpObjectFull(unit);
-                                        wlog(LOG_CURVE, @"[UNIT] unit[%@] = %@", fk, ud);
+                                        NSMutableString *ud = [NSMutableString stringWithFormat:
+                                            @"[UNIT] unit[%@] = %@", fk, dumpObjectFull(unit)];
+                                        // v50：真正的数据在 sectionItem（RankListItemModel）里
+                                        @try {
+                                            id item = [unit valueForKey:@"sectionItem"];
+                                            if (item) {
+                                                [ud appendFormat:@"\n[ITEM] sectionItem = %@\n%@",
+                                                 object_getClassName(item), dumpObjectFull(item)];
+                                            }
+                                        } @catch (NSException *e) {}
+                                        wlog(LOG_CURVE, @"%@", ud);
                                         @try {
                                             [ud writeToFile:[OUT_DIR stringByAppendingPathComponent:@"unit.txt"]
                                                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
