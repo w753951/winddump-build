@@ -2308,6 +2308,33 @@ static NSData *cmdOpenFundflow(void) {
                            @"hint": hasCurve ? @"" : @"已点按钮，但 /curve 仍无数据；可改用 /cmd?op=tap&x=&y= 试另一坐标" });
 }
 
+/* v71：/curve 每次都从视图重读，不复用上一次的解析结果 */
+static BOOL refreshCurveNow(void) {
+    __block BOOL ok = NO;
+    runOnMain(^{
+        @try {
+            UIWindow *key = keyWindowNow();
+            if (!key) return;
+            UIView *target = nil;
+            NSMutableArray *stack = [NSMutableArray arrayWithObject:key];
+            int guard = 0;
+            while (stack.count && guard++ < 8000) {
+                UIView *v = [stack lastObject];
+                [stack removeLastObject];
+                if ([NSStringFromClass([v class]) isEqualToString:@"MoneyFlowMoneyFlowView"]) {
+                    target = v;
+                    break;
+                }
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+            }
+            if (!target) return;
+            cacheCurve(target);
+            ok = YES;
+        } @catch (NSException *e) {}
+    });
+    return ok;
+}
+
 static NSData *handlePath(NSString *path) {
     NSString *p = path;
     NSRange qr = [path rangeOfString:@"?"];
@@ -2427,19 +2454,30 @@ static NSData *handlePath(NSString *path) {
     }
 
     if ([p isEqualToString:@"/curve"]) {
+        // v71：每次请求都回主线程从 MoneyFlowMoneyFlowView 重读，避免返回旧图
+        BOOL forced = [query rangeOfString:@"refresh=1"].location != NSNotFound;
+        BOOL reread = refreshCurveNow();
         [gLock lock];
         NSArray *lines = gCurveLines;
-        NSString *t = gCurveTime2 ?: gCurveTime;
+        NSString *sampledAt = gCurveTime2 ?: gCurveTime;
         NSInteger cnt = gCurveCount;
         int hit = gCurveHit;
         [gLock unlock];
         if (!lines) {
             return jsonResponse(@{ @"code": @(-3),
-                                   @"msg": @"还没有曲线数据。请进入资金流向页并切换一次 tab。" });
+                                   @"msg": @"还没有曲线数据。请进入资金流向页并切换一次 tab。",
+                                   @"reread": @(reread) });
         }
+        NSDateFormatter *dfC = [[NSDateFormatter alloc] init];
+        dfC.dateFormat = @"HH:mm:ss";
+        NSString *now = [dfC stringFromDate:[NSDate date]];
         return jsonResponse(@{ @"code": @0,
-                               @"time": t ?: @"",
+                               @"time": now,                    // 本次读取的时刻（v71 起）
+                               @"sampled_at": sampledAt ?: @"", // 数据真正采集到的时刻
+                               @"reread": @(reread),
+                               @"forced": @(forced),
                                @"count": @(cnt),
+                               @"hits": @(hit),
                                @"lines": lines });
     }
 
@@ -2591,7 +2629,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v70 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v71 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2947,9 +2985,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v70 page 按主 tab 精确识别 + /cmd tap / open_fundflow");
+    wlog(LOG_MET, @"v71 /curve 每次重读 + time 为读取时刻");
 
-    wlog(LOG_MET, @"v70 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v71 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
