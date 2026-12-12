@@ -32,6 +32,7 @@
 #define LOG_RSP   @"rsp.log"
 #define LOG_MET   @"methods.log"
 #define LOG_HTTP  @"http.log"
+#define LOG_CURVE @"curve.log"
 #define HTTP_PORT 18080
 
 static NSMutableArray *gCaptured = nil;
@@ -284,6 +285,36 @@ static IMP o12 = NULL; static void h12(id s, SEL c, id a1) {
     if (o12) ((void (*)(id, SEL, id))o12)(s, c, a1);
 }
 
+/* ---------------- v10：曲线数据通道（MoneyFlowView） ---------------- */
+
+static NSString *gCurveRaw = nil;      // 曲线数据原始 dump
+static NSString *gCurveTime = nil;
+static int gCurveHit = 0;
+
+static IMP o13 = NULL; static void h13(id s, SEL c, id a1) {
+    @try {
+        NSString *dump = dumpObjectFull(a1);
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        [gLock lock];
+        gCurveRaw = dump;
+        gCurveTime = [df stringFromDate:[NSDate date]];
+        gCurveHit++;
+        [gLock unlock];
+        wlog(LOG_CURVE, @"\n########## handleSpeedReceiveData #%d ##########\n%@", gCurveHit, dump);
+        @try {
+            [dump writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.txt"]
+                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o13) ((void (*)(id, SEL, id))o13)(s, c, a1);
+}
+
+static IMP o14 = NULL; static void h14(id s, SEL c) {
+    @try { wlog(LOG_CURVE, @"--- requestDataFromServer ---"); } @catch (NSException *e) {}
+    if (o14) ((void (*)(id, SEL))o14)(s, c);
+}
+
 /* ---------------- 本机 IP ---------------- */
 
 static NSString *localIP(void) {
@@ -357,6 +388,22 @@ static NSData *handlePath(NSString *path) {
         };
         [gLock unlock];
         return jsonResponse(d);
+    }
+
+    if ([p isEqualToString:@"/curve"]) {
+        [gLock lock];
+        NSString *raw = gCurveRaw;
+        NSString *t = gCurveTime;
+        int hit = gCurveHit;
+        [gLock unlock];
+        if (!raw) {
+            return jsonResponse(@{ @"code": @(-3),
+                                   @"msg": @"还没有曲线数据。请进入资金流向页并切换一次 tab。" });
+        }
+        return jsonResponse(@{ @"code": @0,
+                               @"time": t ?: @"",
+                               @"hits": @(hit),
+                               @"raw": raw });
     }
 
     if ([p isEqualToString:@"/fundflow"]) {
@@ -546,6 +593,15 @@ static void installHooks(void) {
         oTask1 = swz(sess, "dataTaskWithRequest:completionHandler:", (IMP)h_task1);
         oTask2 = swz(sess, "dataTaskWithURL:completionHandler:", (IMP)h_task2);
         wlog(LOG_MET, @"HTTP hook: %s", oTask1 ? "ok" : "fail");
+    }
+
+    // v10：曲线数据通道
+    Class mfv = objc_getClass("MoneyFlowView");
+    if (mfv) {
+        o13 = swz(mfv, "handleSpeedReceiveData:", (IMP)h13);
+        o14 = swz(mfv, "requestDataFromServer", (IMP)h14);
+        wlog(LOG_MET, @"曲线 hook: handleSpeedReceiveData=%@ requestDataFromServer=%@",
+             o13 ? @"ok" : @"fail", o14 ? @"ok" : @"fail");
     }
 
     // 起 HTTP 线程
