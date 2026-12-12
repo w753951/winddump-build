@@ -454,7 +454,7 @@ static BOOL scrollStep(id rankView) {
         }
         if (maxRows <= 0) return NO;
 
-        gCurRow += 6;   // 步长放慢，给数值列留出加载时间
+        gCurRow += 4;   // v40：每次只滚 4 行
         if (gCurRow >= maxRows) { gCurRow = 0; gScanPass++; }
 
         for (UITableView *tv in tables) {
@@ -1527,17 +1527,22 @@ static void installHooks(void) {
     }];
     wlog(LOG_MET, @"v24 自动扫描已启动（5s 间隔）");
 
-    // v32：每 0.5 秒滚动采集榜单（分屏读完 124 行）
+    // v40：每 0.5 秒采集一次，但每 2.5 秒才滚动一次（给数值列足够加载时间）
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
         @try {
+            static int tick = 0;
+            tick++;
             if (!gRankView) return;
             collectCurrentScreen((id)gRankView);
-            scrollStep((id)gRankView);
-            static int cnt = 0;
-            if (++cnt % 6 == 0) flushScanResults();
+            if (tick % 5 == 0) {          // 2.5s 滚一次
+                scrollStep((id)gRankView);
+            }
+            if (tick % 10 == 0) {         // 5s 输出一次
+                flushScanResults();
+            }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v32 滚动采集已启动（0.5s 间隔）");
+    wlog(LOG_MET, @"v40 滚动采集已启动（2.5s/步，步长 4 行）");
 
     wlog(LOG_MET, @"v7 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
