@@ -413,10 +413,14 @@ static void cacheCapsule(id view);
 
 /* ---------------- v24：定时自动扫描，不依赖用户点击 ---------------- */
 
+static NSMutableSet *gViewClasses = nil;
+
 static void scanViewTreeAuto(UIView *v, int depth) {
-    if (!v || depth > 9) return;
+    if (!v || depth > 14) return;
     @try {
         const char *cn = object_getClassName(v);
+        if (!gViewClasses) gViewClasses = [NSMutableSet set];
+        [gViewClasses addObject:[NSString stringWithUTF8String:cn]];
         // 曲线宿主
         if (strcmp(cn, "MoneyFlowMoneyFlowView") == 0) {
             cacheCurve((id)v);
@@ -445,11 +449,28 @@ static void scanViewTreeAuto(UIView *v, int depth) {
     } @catch (NSException *e) {}
 }
 
+static time_t gLastClassDump = 0;
+
+static void dumpClassInventory(void) {
+    @try {
+        if (!gViewClasses || gViewClasses.count == 0) return;
+        time_t now = time(NULL);
+        if (now - gLastClassDump < 30) return;
+        gLastClassDump = now;
+        NSArray *sorted = [[gViewClasses allObjects] sortedArrayUsingSelector:@selector(compare:)];
+        NSString *s = [sorted componentsJoinedByString:@"\n"];
+        [s writeToFile:[OUT_DIR stringByAppendingPathComponent:@"viewclasses.txt"]
+           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        wlog(LOG_CURVE, @"[CLASSES] 当前视图树共 %lu 个类", (unsigned long)sorted.count);
+    } @catch (NSException *e) {}
+}
+
 static void autoScan(void) {
     @try {
         @autoreleasepool {
             NSArray *wins = [[UIApplication sharedApplication] windows];
             for (UIWindow *w in wins) scanViewTreeAuto(w, 0);
+            dumpClassInventory();
         }
     } @catch (NSException *e) {}
 }
