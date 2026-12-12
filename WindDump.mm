@@ -91,14 +91,22 @@ static NSString *ivarValue(id obj, Ivar iv, int depth) {
             case '@': {
                 void *raw = *(void **)(base + off);
                 if (!raw) return @"nil";
+                // v51：先验证指针指向的是合法对象，避免 SIGBUS
+                Class vc = object_getClass((__bridge id)raw);
+                if (!vc) return @"(无效指针)";
                 id v = (__bridge id)raw;
                 if (depth < MAX_DEPTH && [v isKindOfClass:[NSArray class]]) {
                     NSArray *a = (NSArray *)v;
                     NSMutableString *s = [NSMutableString stringWithFormat:@"Array(%lu)", (unsigned long)a.count];
                     NSUInteger n = (a.count <= 12) ? a.count : 3;
                     for (NSUInteger i = 0; i < n; i++) {
-                        @try { [s appendFormat:@"\n    [%lu] %@", (unsigned long)i, dumpObjectFullD(a[i], depth + 1)]; }
-                        @catch (NSException *e) {}
+                        @try {
+                            id el = a[i];
+                            if ([el isKindOfClass:[NSString class]] || [el isKindOfClass:[NSNumber class]])
+                                [s appendFormat:@"\n    [%lu] %@", (unsigned long)i, el];
+                            else
+                                [s appendFormat:@"\n    [%lu] %@", (unsigned long)i, dumpObjectFullD(el, depth + 1)];
+                        } @catch (NSException *e) {}
                     }
                     if (a.count > n) [s appendFormat:@"\n    …(共 %lu 项)", (unsigned long)a.count];
                     return s;
@@ -1658,7 +1666,7 @@ static void installHooks(void) {
                 flushScanResults();
             }
             // v47：主动触发刷新，让 App 重新拉数据，把模型层填满
-            if (tick % 40 == 0) {         // 20s 一次
+            if (tick % 80 == 0) {         // v51：40s 一次，降低频率
                 @try {
                     id vc = [gRankView valueForKey:@"viewController"];
                     if (vc && oRLDC2) {
@@ -1684,12 +1692,23 @@ static void installHooks(void) {
                                         id unit = dict[fk];
                                         NSMutableString *ud = [NSMutableString stringWithFormat:
                                             @"[UNIT] unit[%@] = %@", fk, dumpObjectFull(unit)];
-                                        // v50：真正的数据在 sectionItem（RankListItemModel）里
+                                        // v51：只读 item 的直接字段，深度 1，避免 SIGBUS
                                         @try {
                                             id item = [unit valueForKey:@"sectionItem"];
                                             if (item) {
-                                                [ud appendFormat:@"\n[ITEM] sectionItem = %@\n%@",
-                                                 object_getClassName(item), dumpObjectFull(item)];
+                                                [ud appendFormat:@"\n[ITEM] class=%s\n",
+                                                 object_getClassName(item)];
+                                                // 只遍历第一层 ivar，且只处理对象/基础类型
+                                                unsigned int n = 0;
+                                                Ivar *ivs = class_copyIvarList(object_getClass(item), &n);
+                                                for (unsigned int i = 0; i < n && i < 30; i++) {
+                                                    @try {
+                                                        [ud appendFormat:@"  %-22s = %@\n",
+                                                         ivar_getName(ivs[i]),
+                                                         ivarValue(item, ivs[i], 1)];
+                                                    } @catch (NSException *e) {}
+                                                }
+                                                if (ivs) free(ivs);
                                             }
                                         } @catch (NSException *e) {}
                                         wlog(LOG_CURVE, @"%@", ud);
