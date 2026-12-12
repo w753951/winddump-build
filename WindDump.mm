@@ -429,33 +429,31 @@ static void collectLabelTexts(UIView *v, NSMutableArray *out) {
 static NSString *readTableCellsDump(id rankView) {
     NSMutableString *out = [NSMutableString string];
     @try {
-        id mtv = [rankView valueForKey:@"multipleTableView"];
-        if (!mtv) return out;
-        const char *keys[] = {"mFixedTableView", "mMoveTableView"};
-        for (int i = 0; i < 2; i++) {
-            @try {
-                id tv = [mtv valueForKey:@(keys[i])];
-                if (!tv) continue;
-                [out appendFormat:@"\n=== %s ===\n", keys[i]];
-                NSArray *cells = [tv visibleCells];
-                // 按行号排序
-                NSMutableArray *sorted = [NSMutableArray array];
-                for (id c in cells) {
-                    NSIndexPath *ip = nil;
-                    @try { ip = [tv indexPathForCell:c]; } @catch (NSException *e) {}
-                    [sorted addObject:@{@"row": @(ip ? ip.row : 999999), @"cell": c}];
-                }
-                [sorted sortUsingComparator:^NSComparisonResult(id a, id b) {
-                    return [a[@"row"] compare:b[@"row"]];
-                }];
-                for (NSDictionary *d in sorted) {
-                    NSMutableArray *texts = [NSMutableArray array];
-                    collectLabelTexts(d[@"cell"], texts);
-                    [out appendFormat:@"[%@] %@\n", d[@"row"],
-                        [texts componentsJoinedByString:@" | "]];
-                }
-            } @catch (NSException *e) {}
+        // 1. 递归找所有 UITableView，读 visibleCells
+        NSMutableArray *tables = [NSMutableArray array];
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:rankView];
+        int guard = 0;
+        while (stack.count && guard++ < 5000) {
+            UIView *v = [stack lastObject];
+            [stack removeLastObject];
+            if ([v isKindOfClass:[UITableView class]]) [tables addObject:v];
+            for (UIView *s in v.subviews) [stack addObject:s];
         }
+        for (UITableView *tv in tables) {
+            NSArray *cells = [tv visibleCells];
+            [out appendFormat:@"\n=== %s  cells=%lu ===\n",
+                object_getClassName(tv), (unsigned long)cells.count];
+            for (id c in cells) {
+                NSMutableArray *texts = [NSMutableArray array];
+                collectLabelTexts((UIView *)c, texts);
+                [out appendFormat:@"%@\n", [texts componentsJoinedByString:@" | "]];
+            }
+        }
+        // 2. 兜底：整棵视图树里所有 UILabel 文本
+        NSMutableArray *all = [NSMutableArray array];
+        collectLabelTexts((UIView *)rankView, all);
+        [out appendFormat:@"\n=== 全部 UILabel (%lu) ===\n%@\n",
+            (unsigned long)all.count, [all componentsJoinedByString:@" | "]];
     } @catch (NSException *e) {}
     return out;
 }
