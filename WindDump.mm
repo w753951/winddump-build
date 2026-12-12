@@ -431,9 +431,30 @@ static void h41(id s, SEL c, id d, long long rt) {
         @try {
             NSMutableString *m = [NSMutableString string];
             const char *keys[] = {"money1Netins","money2Netins","money3Netins","money4Netins"};
-            for (int i = 0; i < 4; i++)
-                [m appendFormat:@"%@ = %@\n", @(keys[i]), [s valueForKey:@(keys[i])]];
-            wlog(LOG_CURVE, @"\n--- 四条线当前值 ---\n%@", m);
+            for (int i = 0; i < 4; i++) {
+                id arr = [s valueForKey:@(keys[i])];
+                NSUInteger cnt = [arr isKindOfClass:[NSArray class]] ? [(NSArray *)arr count] : 0;
+                [m appendFormat:@"\n%@  count=%lu\n", @(keys[i]), (unsigned long)cnt];
+                if (cnt > 0) {
+                    NSInteger n = cnt < 3 ? (NSInteger)cnt : 3;
+                    for (NSInteger k = 0; k < n; k++) {
+                        @try {
+                            [m appendFormat:@"  [%ld] %@", (long)k,
+                                dumpObjectFull([(NSArray *)arr objectAtIndex:(NSUInteger)k])];
+                        } @catch (NSException *e) {}
+                    }
+                    // 同时把整个数组序列化
+                    @try {
+                        NSData *jd = [NSJSONSerialization dataWithJSONObject:arr
+                                                                     options:NSJSONWritingPrettyPrinted error:nil];
+                        if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"%s.json", keys[i]]] atomically:YES];
+                    } @catch (NSException *e) {}
+                }
+            }
+            wlog(LOG_CURVE, @"\n--- 四条线数据点 ---\n%@", m);
+            [m writeToFile:[OUT_DIR stringByAppendingPathComponent:@"money.txt"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
         } @catch (NSException *e) {}
     } @catch (NSException *e) {}
     if (o41) ((void (*)(id, SEL, id, long long))o41)(s, c, d, rt);
@@ -1017,6 +1038,7 @@ static void installHooks(void) {
     dumpClassMethods("MoneyFlowMoneyFlowView");
     dumpClassMethods("WUChart");
     dumpClassMethods("WUTrendLineChart");
+    dumpClassMethods("WUChartDataItem");
     dumpClassMethods("IndustryAndConceptCapsuleView");
     dumpClassMethods("IndexCapsuleView");
 
