@@ -1,15 +1,46 @@
-name: runner-probe
-on: [push, workflow_dispatch]
+name: build-dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
 jobs:
-  u:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo UBUNTU_OK && uname -a
-  m1:
-    runs-on: macos-13
-    steps:
-      - run: echo MACOS13_OK && xcodebuild -version
-  m2:
+  build:
     runs-on: macos-latest
     steps:
-      - run: echo MACOSLATEST_OK && xcodebuild -version
+      - uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile WindDump.dylib
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -dynamiclib -fobjc-arc -O2 \
+            -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" \
+            -framework Foundation -framework UIKit \
+            -undefined dynamic_lookup \
+            -install_name @executable_path/WindDump.dylib \
+            WindDump.mm -o WindDump.dylib
+          ls -lh WindDump.dylib
+          file WindDump.dylib
+
+      - name: Ad-hoc sign
+        run: |
+          brew install ldid 2>/dev/null || true
+          if command -v ldid >/dev/null; then ldid -S WindDump.dylib && echo "signed ok"; else echo "ldid 不可用，跳过"; fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WindDump-dylib
+          path: WindDump.dylib
+          if-no-files-found: error
