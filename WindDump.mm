@@ -1651,6 +1651,27 @@ static void installHooks(void) {
             if (tick % 10 == 0) {         // 5s 输出一次
                 flushScanResults();
             }
+            // v46：直接从 controller 取 rankListDataSource（RankListModel）并 dump
+            if (tick % 20 == 0) {         // 10s 一次
+                @try {
+                    id vc = [gRankView valueForKey:@"viewController"];
+                    if (!vc) vc = gRankView;
+                    id ds = nil;
+                    @try { ds = [vc valueForKey:@"rankListDataSource"]; } @catch (NSException *e) {}
+                    if (!ds) {
+                        @try { ds = [vc valueForKey:@"dataSource"]; } @catch (NSException *e) {}
+                    }
+                    if (ds) {
+                        NSString *d = dumpObjectFull(ds);
+                        wlog(LOG_CURVE, @"\n[RLM] rankListDataSource = %s\n%@",
+                             object_getClassName(ds), d);
+                        @try {
+                            [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"ranklistmodel.txt"]
+                               atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        } @catch (NSException *e) {}
+                    }
+                } @catch (NSException *e) {}
+            }
         } @catch (NSException *e) {}
     }];
     wlog(LOG_MET, @"v40 滚动采集已启动（2.5s/步，步长 4 行）");
