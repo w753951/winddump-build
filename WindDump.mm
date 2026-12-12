@@ -856,7 +856,13 @@ static int gSubAllTries = 0;
 
 static id   gPeriodSeg  = nil;    // 周期分段控件
 static int  gPeriodStep = 0;      // 扫描步数，0..10
-static BOOL gPeriodDone = NO;    // v62：重开轮扫，每周期停 30 秒
+static BOOL gPeriodDone = YES;   // v73：默认不自动轮扫，必须显式请求（避免盘中偷偷切你的 tab）
+static volatile BOOL gSweepRequested = NO;   // /cmd?op=refresh_multi 置位
+static volatile NSTimeInterval gLastTouchAt = 0;
+static NSTimeInterval idleSeconds(void) {
+    if (gLastTouchAt <= 0) return 9999.0;
+    return [NSDate timeIntervalSinceReferenceDate] - gLastTouchAt;
+}
 
 static NSString *segText(id sg) {
     if (!sg) return @"?";
@@ -945,6 +951,8 @@ static void dumpIvarNames(const char *clsName) {
 static void drivePeriodSweep(void) {
     @try {
         if (!gPeriodSeg || gPeriodDone) return;
+        if (!gSweepRequested) return;            // 没被请求就绝不动 UI
+        if (idleSeconds() < 15.0) return;        // 用户 15 秒内有触摸，先不动
         if (gPeriodStep >= 10) {
             gPeriodDone = YES;
             // 扫描结束，切回「当日实时」，别把用户界面留在别的周期上
@@ -2342,6 +2350,15 @@ static BOOL refreshCurveNow(void) {
       再跑几次主 RunLoop 给排队的 UIControl action 执行机会
    3) 全程 8 秒超时，超时返回 -20 */
 
+static void (*oSendEvent)(id, SEL, UIEvent *) = NULL;
+static void hSendEvent(id s, SEL c, UIEvent *ev) {
+    @try {
+        if (ev && ev.type == UIEventTypeTouches)
+            gLastTouchAt = [NSDate timeIntervalSinceReferenceDate];
+    } @catch (NSException *e) {}
+    if (oSendEvent) oSendEvent(s, c, ev);
+}
+
 static volatile int gForceActiveState = 0;
 static NSInteger (*oAppState)(id, SEL) = NULL;
 
@@ -2559,8 +2576,15 @@ static NSData *handlePath(NSString *path) {
         if ([op isEqualToString:@"refresh_multi"]) {
             gPeriodStep = 0;
             gPeriodDone = NO;
+            gSweepRequested = YES;
             return jsonResponse(@{ @"code": @0, @"accepted": @(YES), @"eta": @(100),
-                                   @"msg": @"已开始轮扫 5 个周期，约 100 秒后 /multi 返回完整数据" });
+                                   @"idle_secs": @((int)idleSeconds()),
+                                   @"msg": @"已排队。只有当你 15 秒内没碰屏幕时才会真正切 tab 轮扫，约 100 秒完成。取消用 op=cancel_sweep" });
+        }
+        if ([op isEqualToString:@"cancel_sweep"]) {
+            gSweepRequested = NO;
+            gPeriodDone = YES;
+            return jsonResponse(@{ @"code": @0, @"cancelled": @(YES) });
         }
         if ([op isEqualToString:@"switch_tab"]) return cmdSwitchTab(tabName);
         if ([op isEqualToString:@"tap"]) {
@@ -2580,10 +2604,13 @@ static NSData *handlePath(NSString *path) {
             return cmdFetchPeriod(tabName, fr);
         }
         if ([op isEqualToString:@"prefetch_all"]) {
+            // 与 refresh_multi 相同：只排队，不会在你看盘时突然切 tab
             gPeriodStep = 0;
             gPeriodDone = NO;
+            gSweepRequested = YES;
             return jsonResponse(@{ @"code": @0, @"accepted": @(YES), @"eta": @(100),
-                                   @"msg": @"已开始轮扫 5 个周期（前台执行），约 100 秒后 /multi 完整" });
+                                   @"idle_secs": @((int)idleSeconds()),
+                                   @"msg": @"已排队，等你 15 秒不动屏幕才执行；取消用 op=cancel_sweep" });
         }
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab" });
     }
@@ -2618,7 +2645,11 @@ static NSData *handlePath(NSString *path) {
         @try { obj = [NSJSONSerialization JSONObjectWithData:fd options:0 error:nil]; }
         @catch (NSException *e) {}
         if (!obj) return jsonResponse(@{ @"code": @(-6), @"msg": @"industry_multi.json 解析失败" });
-        return jsonResponse(obj);
+        NSMutableDictionary *md = [obj isKindOfClass:[NSDictionary class]]
+            ? [obj mutableCopy] : [NSMutableDictionary dictionary];
+        md[@"sweeping"] = @(gSweepRequested && !gPeriodDone);
+        md[@"idle_secs"] = @((int)idleSeconds());
+        return jsonResponse(md);
     }
 
     if ([p isEqualToString:@"/curve"]) {
@@ -2797,7 +2828,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v72 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v73 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2838,6 +2869,13 @@ static void installHooks(void) {
     dumpIvarNames("RankListCellModel");
 
     // v9：抓 HTTP 请求
+    // v73：记录用户最后触摸时间，轮扫据此判断「现在能不能动界面」
+    Class winCls = objc_getClass("UIWindow");
+    if (winCls) {
+        oSendEvent = (void (*)(id, SEL, UIEvent *))swz(winCls, "sendEvent:", (IMP)hSendEvent);
+        wlog(LOG_MET, @"v73 sendEvent hook: %s", oSendEvent ? "ok" : "fail");
+    }
+
     // v72：可在 fetch_period 期间临时把 applicationState 伪装成 Active
     Class uiAppCls = objc_getClass("UIApplication");
     if (uiAppCls) {
@@ -3160,9 +3198,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v72 fetch_period（后台可读）+ applicationState 伪装");
+    wlog(LOG_MET, @"v73 轮扫改为显式请求 + 15 秒空闲才动 UI");
 
-    wlog(LOG_MET, @"v72 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v73 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
