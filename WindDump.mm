@@ -60,6 +60,7 @@ static void wlog(NSString *file, NSString *fmt, ...) {
         NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
         va_end(ap);
         NSString *path = [OUT_DIR stringByAppendingPathComponent:file];
+        if (maxPts == 0) return;// 空数据不覆盖缓存
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss.SSS";
         NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], body];
@@ -409,6 +410,7 @@ static id h25(id s, SEL c, long long idx) {
 }
 
 static void cacheCurve(id view);
+static void cacheCapsule(id view);
 
 /* ---------------- v24：定时自动扫描，不依赖用户点击 ---------------- */
 
@@ -422,15 +424,7 @@ static void scanViewTreeAuto(UIView *v, int depth) {
         }
         // 「行业/概念」板块视图
         else if (strcmp(cn, "IndustryAndConceptCapsuleView") == 0) {
-            @try {
-                NSNumber *up = [v valueForKey:@"hasGetUpData"];
-                if (up && [up boolValue]) {
-                    static int capN = 0;
-                    if (capN++ % 12 == 0) {   // 降频，避免日志爆炸
-                        wlog(LOG_CURVE, @"[AUTO] Capsule 已拿到数据");
-                    }
-                }
-            } @catch (NSException *e) {}
+            cacheCapsule((id)v);
         }
         for (UIView *sub in v.subviews) scanViewTreeAuto(sub, depth + 1);
     } @catch (NSException *e) {}
@@ -469,10 +463,41 @@ static NSArray *convertLine(id arr) {
     return out;
 }
 
+static NSString *gCapsuleDump = nil;
+static NSDictionary *gCapsuleDict = nil;
+static NSString *gCapsuleTime = nil;
+
+static void cacheCapsule(id view) {
+    @try {
+        id md = [view valueForKey:@"modelDict"];
+        if (!md) return;
+        if ([md isKindOfClass:[NSDictionary class]] && [(NSDictionary *)md count] == 0) return;
+
+        NSString *d = dumpObjectFull(md);
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        [gLock lock];
+        gCapsuleDict = [md isKindOfClass:[NSDictionary class]] ? (NSDictionary *)md : nil;
+        gCapsuleDump = d;
+        gCapsuleTime = [df stringFromDate:[NSDate date]];
+        [gLock unlock];
+
+        [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"capsule.txt"]
+           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        @try {
+            if ([md isKindOfClass:[NSDictionary class]]) {
+                NSData *jd = [NSJSONSerialization dataWithJSONObject:md
+                                                             options:NSJSONWritingPrettyPrinted error:nil];
+                if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"capsule.json"] atomically:YES];
+            }
+        } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"[CAPSULE] 已缓存 modelDict，%lu 项", (unsigned long)[md count]);
+    } @catch (NSException *e) {}
+}
+
 static void cacheCurve(id view) {
     @try {
-        NSArray *names = @[@"机构", @"主力", @"大户", @"散户"];
-        const char *keys[] = {"money1Netins","money2Netins","money3Netins","money4Netins"};
+        NSArray *names = @[@"机构", @"主力", @"大户", @"散户"];        const char *keys[] = {"money1Netins","money2Netins","money3Netins","money4Netins"};
         NSMutableArray *lines = [NSMutableArray array];
         NSInteger maxPts = 0;
         for (int i = 0; i < 4; i++) {
@@ -482,6 +507,7 @@ static void cacheCurve(id view) {
             if ((NSInteger)pts.count > maxPts) maxPts = (NSInteger)pts.count;
             [lines addObject:@{ @"name": names[i], @"count": @(pts.count), @"points": pts }];
         }
+        if (maxPts == 0) return;   // 视图刚创建时读到空数组，不覆盖已有缓存
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss";
         [gLock lock];
@@ -857,6 +883,24 @@ static NSData *handlePath(NSString *path) {
         };
         [gLock unlock];
         return jsonResponse(d);
+    }
+
+    if ([p isEqualToString:@"/industry"]) {
+        [gLock lock];
+        NSString *d = gCapsuleDump;
+        NSDictionary *dict = gCapsuleDict;
+        NSString *t = gCapsuleTime;
+        [gLock unlock];
+        if (!d) {
+            return jsonResponse(@{ @"code": @(-4),
+                                   @"msg": @"还没有行业/概念板块数据。请切到「行业」或「概念」tab 并等榜单加载。" });
+        }
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        out[@"code"] = @0;
+        out[@"time"] = t ?: @"";
+        if (dict) out[@"count"] = @([dict count]);
+        out[@"raw"] = d;
+        return jsonResponse(out);
     }
 
     if ([p isEqualToString:@"/curve"]) {
