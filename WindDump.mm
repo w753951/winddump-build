@@ -524,6 +524,7 @@ static void flushScanResults(void) {
 
 // 按 UILabel 的屏幕坐标重建表格行
 static NSArray *rebuildTable(id rankView) {
+    NSMutableArray *debug = [NSMutableArray array];   // 调试用：全部 label
     NSMutableArray *lefts  = [NSMutableArray array];   // 名称列（x 小）
     NSMutableArray *rights = [NSMutableArray array];   // 数值列（x 大）
     @try {
@@ -537,11 +538,32 @@ static NSArray *rebuildTable(id rankView) {
                 if (l.text.length) {
                     CGRect r = [l convertRect:l.bounds toView:nil];
                     NSDictionary *d = @{ @"x": @(r.origin.x), @"y": @(r.origin.y), @"t": l.text };
+                    [debug addObject:d];
                     if (r.origin.x < 172.0) [lefts addObject:d];
                     else [rights addObject:d];
                 }
             }
             for (UIView *s in v.subviews) [stack addObject:s];
+        }
+        // 输出原始坐标，便于诊断
+        static time_t lastDbg = 0;
+        time_t now = time(NULL);
+        if (now - lastDbg > 10 && debug.count > 0) {
+            lastDbg = now;
+            NSMutableString *s = [NSMutableString stringWithFormat:
+                @"labels=%lu  lefts=%lu  rights=%lu\n",
+                (unsigned long)debug.count, (unsigned long)lefts.count, (unsigned long)rights.count];
+            int n = 0;
+            for (NSDictionary *d in debug) {
+                if (n++ > 50) break;
+                [s appendFormat:@"  x=%7.1f y=%7.1f  %@\n",
+                 [d[@"x"] doubleValue], [d[@"y"] doubleValue], d[@"t"]];
+            }
+            wlog(LOG_CURVE, @"\n[LABELS]\n%@", s);
+            @try {
+                [s writeToFile:[OUT_DIR stringByAppendingPathComponent:@"labels_dbg.txt"]
+                    atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            } @catch (NSException *e) {}
         }
     } @catch (NSException *e) {}
 
