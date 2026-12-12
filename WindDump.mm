@@ -1698,18 +1698,20 @@ static void installHooks(void) {
                                             if (item) {
                                                 [ud appendFormat:@"\n[ITEM] class=%s\n",
                                                  object_getClassName(item)];
-                                                // v52：indicatorCellDict 里每个指标一个 CellModel
+                                                // v53：用 ivar 直接读 indicatorCellDict（KVC 可能没有 getter）
                                                 @try {
-                                                    id cellDict = [item valueForKey:@"indicatorCellDict"];
+                                                    Ivar cdiv = class_getInstanceVariable(object_getClass(item), "indicatorCellDict");
+                                                    id cellDict = cdiv ? object_getIvar(item, cdiv) : nil;
+                                                    if (!cellDict) {
+                                                        @try { cellDict = [item valueForKey:@"indicatorCellDict"]; } @catch (NSException *e) {}
+                                                    }
                                                     if ([cellDict isKindOfClass:[NSDictionary class]]) {
-                                                        [ud appendFormat:@"[CELLDICT] count=%lu\n",
-                                                         (unsigned long)[(NSDictionary *)cellDict count]];
-                                                        for (id key in (NSDictionary *)cellDict) {
+                                                        NSDictionary *cd = (NSDictionary *)cellDict;
+                                                        [ud appendFormat:@"[CELLDICT] count=%lu\n", (unsigned long)cd.count];
+                                                        for (id key in cd) {
                                                             @try {
-                                                                id cell = ((NSDictionary *)cellDict)[key];
-                                                                [ud appendFormat:@"  [%@] %s\n",
-                                                                 key, object_getClassName(cell)];
-                                                                // 读 cell 的直接字段
+                                                                id cell = cd[key];
+                                                                [ud appendFormat:@"  [%@] %s\n", key, object_getClassName(cell)];
                                                                 unsigned int cn = 0;
                                                                 Ivar *civs = class_copyIvarList(object_getClass(cell), &cn);
                                                                 for (unsigned int k = 0; k < cn && k < 15; k++) {
@@ -1721,6 +1723,9 @@ static void installHooks(void) {
                                                                 if (civs) free(civs);
                                                             } @catch (NSException *e) {}
                                                         }
+                                                    } else {
+                                                        [ud appendFormat:@"[CELLDICT] 不是字典: %s\n",
+                                                         cellDict ? object_getClassName(cellDict) : "nil"];
                                                     }
                                                 } @catch (NSException *e) {}
                                             }
