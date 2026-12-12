@@ -411,6 +411,33 @@ static id h25(id s, SEL c, long long idx) {
 static void cacheCurve(id view);
 static void cacheCapsule(id view);
 
+/* ---------------- v43：cell 生成 hook ---------------- */
+
+static IMP oCell = NULL;
+
+static id hCell(id s, SEL c, id tv, id indexPath) {
+    id cell = nil;
+    if (oCell) cell = ((id (*)(id, SEL, id, id))oCell)(s, c, tv, indexPath);
+    @try {
+        NSInteger sec = 0, row = 0;
+        @try { sec = [[indexPath valueForKey:@"section"] integerValue]; } @catch (NSException *e) {}
+        @try { row = [[indexPath valueForKey:@"row"] integerValue]; } @catch (NSException *e) {}
+        // 限流：每 25 个 cell dump 一次，避免日志爆炸
+        static int n = 0;
+        n++;
+        if (n <= 5 || n % 25 == 0) {
+            NSString *d = dumpObjectFull(cell);
+            wlog(LOG_CURVE, @"\n[CELL s=%ld r=%ld #%d]\n%@", (long)sec, (long)row, n, d);
+            @try {
+                [d writeToFile:[OUT_DIR stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"cell_%d.txt", n]]
+                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            } @catch (NSException *e) {}
+        }
+    } @catch (NSException *e) {}
+    return cell;
+}
+
 /* ---------------- v24：定时自动扫描，不依赖用户点击 ---------------- */
 
 static NSMutableSet *gViewClasses = nil;
@@ -1530,10 +1557,15 @@ static void installHooks(void) {
              o43!=NULL, o44!=NULL, o45!=NULL, o46!=NULL, o47!=NULL);
     }
 
-    // v42：dump RankListDetailsController 方法表，找刷新/重载入口
+    // v42：dump 方法表（类可能要进页面才注册，失败就跳过）
     dumpClassMethods("RankListDetailsController");
-    dumpClassMethods("MultipleTableView");
-    dumpClassMethods("HeaderViewCell");
+
+    // v43：hook cell 生成，抓 cell 里的数据模型（比读 label 文本精确）
+    Class mtvCls = objc_getClass("MultipleTableView");
+    if (mtvCls) {
+        oCell = swz(mtvCls, "tableView:cellForRowAtIndexPath:", (IMP)hCell);
+        wlog(LOG_MET, @"v43 cell hook: %s", oCell ? "ok" : "fail");
+    }
 
     // 起 HTTP 线程
     pthread_t th;
