@@ -242,11 +242,15 @@ static void cacheSubData(id subData, long long rspType) {
 
 /* ---------------- hook ---------------- */
 
+static id gMgr = nil;          // v57：SpeedRequestManage 实例，从 hook 里白捡，用来发自己的订阅
+
 static IMP o1 = NULL; static void h1(id s, SEL c, id a1) {
+    if (!gMgr) gMgr = s;
     @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest: #####\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o1) ((void (*)(id, SEL, id))o1)(s, c, a1);
 }
 static IMP o2 = NULL; static void h2(id s, SEL c, id a1, BOOL a2) {
+    if (!gMgr) gMgr = s;
     @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest:: (flag=%d) #####\n%@", (int)a2, dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o2) ((void (*)(id, SEL, id, BOOL))o2)(s, c, a1, a2);
 }
@@ -719,6 +723,43 @@ static void publishIndustryModel(NSArray *rows) {
 // 自动滚动采集用的状态
 static UIView *gRankView = nil;
 static NSArray *rebuildTable(id rankView);   // 前置声明
+
+/* ---------------- v57：主动订阅行业榜全部代码 ----------------
+   App 自己只对首屏 15 个代码发 MarketSubArgs，滚动不会补订阅，
+   所以界面滑下去全是 --。这里拿 sectionWindCodeList 的 124 个代码自己发一次。 */
+
+static int gSubAllTries = 0;
+
+static void subscribeAllIndustry(id ds) {
+    @try {
+        if (!gMgr) return;
+        if (gSubAllTries >= 6) return;
+        id codeList = ivarObjectNamed(ds, "sectionWindCodeList");
+        id indList  = ivarObjectNamed(ds, "indicatorList");
+        if (![codeList isKindOfClass:[NSArray class]] || [(NSArray *)codeList count] == 0) return;
+        if (![indList isKindOfClass:[NSArray class]] || [(NSArray *)indList count] == 0) return;
+        Class subCls = objc_getClass("MarketSubArgs");
+        if (!subCls) { wlog(LOG_REQ, @"[SUBALL] 找不到 MarketSubArgs"); return; }
+
+        id args = [[subCls alloc] init];
+        @try { [args setValue:codeList forKey:@"WindCodes"]; }
+        @catch (NSException *e) { wlog(LOG_REQ, @"[SUBALL] 设 WindCodes 失败: %@", e.reason); return; }
+        @try { [args setValue:indList forKey:@"SubArray"]; } @catch (NSException *e) {}
+        @try { [args setValue:@(7) forKey:@"requestType"]; } @catch (NSException *e) {}
+        @try {
+            id vc = [gRankView valueForKey:@"viewController"];
+            if (vc) [args setValue:vc forKey:@"receiver"];
+        } @catch (NSException *e) {}
+
+        gSubAllTries++;
+        wlog(LOG_REQ, @"[SUBALL] 第 %d 次：订阅 %lu 个代码 × %lu 个指标",
+             gSubAllTries, (unsigned long)[(NSArray *)codeList count], (unsigned long)[(NSArray *)indList count]);
+        if (o2)      ((void (*)(id, SEL, id, BOOL))o2)(gMgr, @selector(doSpeedUpRequest::), args, NO);
+        else if (o1) ((void (*)(id, SEL, id))o1)(gMgr, @selector(doSpeedUpRequest:), args);
+    } @catch (NSException *e) {
+        wlog(LOG_REQ, @"[SUBALL] 异常: %@", e.reason);
+    }
+}
 static void dumpClassMethods(const char *name);
 static IMP swz(Class cls, const char *selName, IMP newImp);
 static CGFloat gScrollY = 0;
@@ -1710,7 +1751,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v56 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v57 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -1966,7 +2007,7 @@ static void installHooks(void) {
                 } @catch (NSException *e) {}
             }
             // v46：直接从 controller 取 rankListDataSource（RankListModel）并 dump
-            if (tick % 8 == 0) {          // v56：4s 一次，采一屏 + 滚一屏，边滚边累积
+            if (tick % 20 == 0) {         // v57：10s 一次；不滚动（滚动不补订阅，还会卡死主线程）
                 @try {
                     id vc = [gRankView valueForKey:@"viewController"];
                     if (!vc) vc = gRankView;
@@ -2005,15 +2046,15 @@ static void installHooks(void) {
                             }
                         } @catch (NSException *e) {}
                     }
-                    // v56：采完这一屏立刻滚一屏，边滚边累积，直到 124 行全有值
-                    if (gModelFilled < gModelRowCount) scrollStep((id)gRankView);
+                    // v57：App 只订阅首屏 15 个代码，剩下 109 个自己发订阅
+                    if (ds && gModelFilled < gModelRowCount) subscribeAllIndustry(ds);
                 } @catch (NSException *e) {}
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v56 滚动采集已启动（4s 采一屏 + 滚一屏，124 行约 40s 补满）");
+    wlog(LOG_MET, @"v57 主动订阅已就绪（10s 采集；不足 124 行时自己发 MarketSubArgs 全量订阅）");
 
-    wlog(LOG_MET, @"v56 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v57 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
