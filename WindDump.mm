@@ -444,6 +444,24 @@ static void scanViewTreeAuto(UIView *v, int depth) {
                        atomically:YES encoding:NSUTF8StringEncoding error:nil];
                 } @catch (NSException *e) {}
             }
+            // v28：数据在 RankListDetailsController 里，顺着 viewController 掏
+            @try {
+                id vc = [v valueForKey:@"viewController"];
+                if (vc) {
+                    static time_t lastVC = 0;
+                    time_t now2 = time(NULL);
+                    if (now2 - lastVC > 45) {
+                        lastVC = now2;
+                        NSString *vd = dumpObjectFull(vc);
+                        wlog(LOG_CURVE, @"\n[VC-DUMP %s]\n%@",
+                             object_getClassName(vc), vd);
+                        @try {
+                            [vd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"list_vc.txt"]
+                                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        } @catch (NSException *e) {}
+                    }
+                }
+            } @catch (NSException *e) {}
         }
         for (UIView *sub in v.subviews) scanViewTreeAuto(sub, depth + 1);
     } @catch (NSException *e) {}
