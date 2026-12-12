@@ -408,6 +408,34 @@ static id h25(id s, SEL c, long long idx) {
     return r;
 }
 
+/* ---------------- v16：递归 dump 视图树，直接找曲线视图 ---------------- */
+
+static void dumpViewTree(UIView *v, int depth, NSMutableString *out) {
+    if (!v || depth > 7) return;
+    @try {
+        NSString *pad = [@"" stringByPaddingToLength:(NSUInteger)(depth * 2)
+                                          withString:@" " startingAtIndex:0];
+        [out appendFormat:@"%@%s  %s\n", pad,
+            object_getClassName(v),
+            NSStringFromCGRect(v.frame).UTF8String];
+        for (UIView *sub in v.subviews) dumpViewTree(sub, depth + 1, out);
+    } @catch (NSException *e) {}
+}
+
+static void dumpTreeOf(id controller, const char *tag) {
+    @try {
+        NSMutableString *tree = [NSMutableString string];
+        UIView *root = nil;
+        @try { root = [controller valueForKey:@"view"]; } @catch (NSException *e) {}
+        if (!root) return;
+        [tree appendFormat:@"\n===== 视图树 [%s] %s =====\n", tag, object_getClassName(controller)];
+        dumpViewTree(root, 0, tree);
+        [tree writeToFile:[OUT_DIR stringByAppendingPathComponent:@"viewtree.txt"]
+               atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        wlog(LOG_CURVE, @"%@", tree);
+    } @catch (NSException *e) {}
+}
+
 /* ---------------- v15：MoneyFlowViewController 的 chartView ---------------- */
 
 static IMP o33=NULL,o34=NULL,o35=NULL;
@@ -447,6 +475,7 @@ static void h35(id s, SEL c, id a1) {
         id cv = nil;
         @try { cv = [s valueForKey:@"chartView"]; } @catch (NSException *e) {}
         wlog(LOG_CURVE, @"  chartView = %s", cv ? object_getClassName(cv) : "nil");
+        dumpTreeOf(s, "MFVC-onHeadClick");
     } @catch (NSException *e) {}
     if (o35) ((void (*)(id, SEL, id))o35)(s, c, a1);
 }
