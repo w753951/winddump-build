@@ -83,7 +83,7 @@ static NSString *ivarValue(id obj, Ivar iv, int depth) {
                 if (depth < MAX_DEPTH && [v isKindOfClass:[NSArray class]]) {
                     NSArray *a = (NSArray *)v;
                     NSMutableString *s = [NSMutableString stringWithFormat:@"Array(%lu)", (unsigned long)a.count];
-                    NSUInteger n = a.count < 3 ? a.count : 3;
+                    NSUInteger n = (a.count <= 12) ? a.count : 3;
                     for (NSUInteger i = 0; i < n; i++) {
                         @try { [s appendFormat:@"\n    [%lu] %@", (unsigned long)i, dumpObjectFullD(a[i], depth + 1)]; }
                         @catch (NSException *e) {}
