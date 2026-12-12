@@ -1760,6 +1760,7 @@ static NSData *handlePath(NSString *path) {
         NSString *help = [NSString stringWithFormat:
             @"WindDump HTTP 接口已就绪\n\n"
              "本机地址: http://%@:%d\n\n"
+             "GET /multi                     多周期行业榜（当日/5/10/20/60日）\n"
              "GET /fundflow                  全部最新数据\n"
              "GET /fundflow?limit=20         限制条数\n"
              "GET /fundflow?code=884028      按代码查\n"
@@ -1800,6 +1801,21 @@ static NSData *handlePath(NSString *path) {
                                @"source": model ? @"model" : @"screen",
                                @"count": @(rows.count), @"filled": @(filled),
                                @"rows": rows });
+    }
+
+    if ([p isEqualToString:@"/multi"]) {
+        // v64：直接把多周期文件吐出去，电脑端一条 curl 拿 5 个周期
+        NSString *fp = [OUT_DIR stringByAppendingPathComponent:@"industry_multi.json"];
+        NSData *fd = [NSData dataWithContentsOfFile:fp];
+        if (!fd) {
+            return jsonResponse(@{ @"code": @(-5),
+                                   @"msg": @"还没有多周期数据。先注入 v63+ 并切到行业 tab 等 170 秒完成轮扫。" });
+        }
+        id obj = nil;
+        @try { obj = [NSJSONSerialization JSONObjectWithData:fd options:0 error:nil]; }
+        @catch (NSException *e) {}
+        if (!obj) return jsonResponse(@{ @"code": @(-6), @"msg": @"industry_multi.json 解析失败" });
+        return jsonResponse(obj);
     }
 
     if ([p isEqualToString:@"/curve"]) {
@@ -1967,7 +1983,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v63 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v64 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2308,9 +2324,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v63 周期轮扫 + 每周期独立补订阅（修 filled 判据）");
+    wlog(LOG_MET, @"v64 周期轮扫 + /multi 端点（电脑端可直接拉多周期）");
 
-    wlog(LOG_MET, @"v63 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v64 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
