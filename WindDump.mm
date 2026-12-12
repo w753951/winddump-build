@@ -362,6 +362,44 @@ static id h21(id s, SEL c, id a1, id a2) {
     return o21 ? ((id(*)(id,SEL,id,id))o21)(s,c,a1,a2) : nil;
 }
 
+/* ---------------- v12：ZJLX 页面控制器数据通道 ---------------- */
+
+static IMP o23=NULL,o24=NULL,o25=NULL;
+
+// 当前分组更新消息 —— 曲线刷新的核心入口
+static void h23(id s, SEL c, id a1) {
+    @try {
+        wlog(LOG_CURVE, @"\n########## [ZJLX] processCurrentGroupUpdatedMsg ##########\n%@",
+             dumpObjectFull(a1));
+        @try {
+            id l = [s valueForKey:@"leftDetailsVC"];
+            id r = [s valueForKey:@"rightDetailsVC"];
+            id d = [s valueForKey:@"detailsController"];
+            wlog(LOG_CURVE, @"  left  = %s\n  right = %s\n  detail= %s",
+                 l ? object_getClassName(l) : "nil",
+                 r ? object_getClassName(r) : "nil",
+                 d ? object_getClassName(d) : "nil");
+        } @catch (NSException *e) {}
+        @try {
+            [dumpObjectFull(a1) writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.txt"]
+                                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o23) ((void (*)(id, SEL, id))o23)(s, c, a1);
+}
+
+// tab 点击
+static void h24(id s, SEL c, id a1) {
+    @try { wlog(LOG_CURVE, @"[ZJLX] onHeadClick: %@", a1); } @catch (NSException *e) {}
+    if (o24) ((void (*)(id, SEL, id))o24)(s, c, a1);
+}
+
+// 取子控制器
+static id h25(id s, SEL c, long long idx) {
+    @try { wlog(LOG_CURVE, @"[ZJLX] getDetailController: %lld", idx); } @catch (NSException *e) {}
+    return o25 ? ((id (*)(id, SEL, long long))o25)(s, c, idx) : nil;
+}
+
 /* ---------------- 本机 IP ---------------- */
 
 static NSString *localIP(void) {
@@ -669,6 +707,16 @@ static void installHooks(void) {
 
     wlog(LOG_MET, @"v11 曲线覆盖: cfw=%d mfv=%d wkv=%d uiv=%d",
          o15!=NULL, o18!=NULL, o19!=NULL, o20!=NULL);
+
+    // v12：ZJLX 页面控制器
+    Class zjlx = objc_getClass("ZJLXTabBarListViewController");
+    if (zjlx) {
+        o23 = swz(zjlx, "processCurrentGroupUpdatedMsg:", (IMP)h23);
+        o24 = swz(zjlx, "onHeadClick:", (IMP)h24);
+        o25 = swz(zjlx, "getDetailController:", (IMP)h25);
+        wlog(LOG_MET, @"v12 ZJLX: msg=%d head=%d detail=%d",
+             o23 != NULL, o24 != NULL, o25 != NULL);
+    }
 
     // 起 HTTP 线程
     pthread_t th;
