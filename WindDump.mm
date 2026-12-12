@@ -1698,17 +1698,31 @@ static void installHooks(void) {
                                             if (item) {
                                                 [ud appendFormat:@"\n[ITEM] class=%s\n",
                                                  object_getClassName(item)];
-                                                // 只遍历第一层 ivar，且只处理对象/基础类型
-                                                unsigned int n = 0;
-                                                Ivar *ivs = class_copyIvarList(object_getClass(item), &n);
-                                                for (unsigned int i = 0; i < n && i < 30; i++) {
-                                                    @try {
-                                                        [ud appendFormat:@"  %-22s = %@\n",
-                                                         ivar_getName(ivs[i]),
-                                                         ivarValue(item, ivs[i], 1)];
-                                                    } @catch (NSException *e) {}
-                                                }
-                                                if (ivs) free(ivs);
+                                                // v52：indicatorCellDict 里每个指标一个 CellModel
+                                                @try {
+                                                    id cellDict = [item valueForKey:@"indicatorCellDict"];
+                                                    if ([cellDict isKindOfClass:[NSDictionary class]]) {
+                                                        [ud appendFormat:@"[CELLDICT] count=%lu\n",
+                                                         (unsigned long)[(NSDictionary *)cellDict count]];
+                                                        for (id key in (NSDictionary *)cellDict) {
+                                                            @try {
+                                                                id cell = ((NSDictionary *)cellDict)[key];
+                                                                [ud appendFormat:@"  [%@] %s\n",
+                                                                 key, object_getClassName(cell)];
+                                                                // 读 cell 的直接字段
+                                                                unsigned int cn = 0;
+                                                                Ivar *civs = class_copyIvarList(object_getClass(cell), &cn);
+                                                                for (unsigned int k = 0; k < cn && k < 15; k++) {
+                                                                    @try {
+                                                                        [ud appendFormat:@"      %-18s = %@\n",
+                                                                         ivar_getName(civs[k]), ivarValue(cell, civs[k], 1)];
+                                                                    } @catch (NSException *e) {}
+                                                                }
+                                                                if (civs) free(civs);
+                                                            } @catch (NSException *e) {}
+                                                        }
+                                                    }
+                                                } @catch (NSException *e) {}
                                             }
                                         } @catch (NSException *e) {}
                                         wlog(LOG_CURVE, @"%@", ud);
