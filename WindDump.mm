@@ -2158,6 +2158,156 @@ static NSData *cmdSwitchTab(NSString *name) {
     return jsonResponse(@{ @"code": @0, @"switched": @(ok), @"hit": hitCls, @"name": name });
 }
 
+/* ================= v70：/cmd?op=tap 与 /cmd?op=open_fundflow =================
+   说明：tap 走「坐标 → hitTest → 命中控件 → sendActions」，
+   不用 IOHIDEvent 注入——iOS 15 上 IOHID 私有符号不稳定，而这条路径行为等价且不会崩。 */
+
+static NSString *tabPageName(NSInteger idx) {
+    switch (idx) {
+        case 0: return @"all";
+        case 1: return @"index";
+        case 2: return @"industry";
+        case 3: return @"concept";
+        case 4: return @"shsc";
+        default: return @"unknown";
+    }
+}
+
+/* 当前真实页面（必须主线程调用）：以主 tab 的选择为准，不再靠代码前缀猜 */
+static NSString *currentPageTag(void) {
+    UIWindow *key = keyWindowNow();
+    if (!key) return nil;
+    id seg = findMainTabSeg(key);
+    if (!seg) return nil;
+    @try {
+        NSInteger idx = [[seg valueForKey:@"selectedSegmentIndex"] integerValue];
+        return tabPageName(idx);
+    } @catch (NSException *e) { return nil; }
+}
+
+/* /cmd?op=tap&x=&y= —— 按逻辑坐标命中控件并触发 */
+static NSData *cmdTap(int x, int y) {
+    static NSTimeInterval lastTapAt = 0;
+    static int lastTapX = -9999, lastTapY = -9999;
+    static NSData *lastTapResp = nil;
+
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (lastTapResp && x == lastTapX && y == lastTapY && (now - lastTapAt) < 0.3) {
+        return lastTapResp;   // 300ms 内同坐标重复，直接返回上次结果
+    }
+
+    __block BOOL tapped = NO;
+    __block BOOL outOfRange = NO;
+    __block NSString *hitCls = nil;
+    __block NSString *hitText = nil;
+    __block int winW = 0, winH = 0;
+
+    runOnMain(^{
+        UIWindow *key = keyWindowNow();
+        if (!key) return;
+        CGRect b = key.bounds;
+        winW = (int)b.size.width;
+        winH = (int)b.size.height;
+        if (x < 0 || y < 0 || x >= winW || y >= winH) { outOfRange = YES; return; }
+        UIView *v = nil;
+        @try { v = [key hitTest:CGPointMake(x, y) withEvent:nil]; } @catch (NSException *e) {}
+        UIView *cur = v;
+        int g = 0;
+        while (cur && g++ < 24) {
+            @try {
+                if ([cur isKindOfClass:[UIControl class]]) {
+                    [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    tapped = YES;
+                    hitCls = NSStringFromClass([cur class]);
+                    hitText = viewTextOf(cur);
+                    return;
+                }
+            } @catch (NSException *e) {}
+            cur = cur.superview;
+        }
+        if (v) hitCls = NSStringFromClass([v class]);
+    });
+
+    NSData *resp = nil;
+    if (outOfRange) {
+        resp = jsonResponse(@{ @"code": @(-11), @"msg": @"坐标超界",
+                               @"w": @(winW), @"h": @(winH) });
+    } else if (!tapped) {
+        resp = jsonResponse(@{ @"code": @(-13), @"msg": @"该坐标没有可触发的控件",
+                               @"x": @(x), @"y": @(y), @"hit": hitCls ?: @"" });
+    } else {
+        resp = jsonResponse(@{ @"code": @0, @"tapped": @(YES), @"x": @(x), @"y": @(y),
+                               @"hit": hitCls ?: @"", @"text": hitText ?: @"",
+                               @"method": @"hitTest" });
+    }
+    lastTapAt = now; lastTapX = x; lastTapY = y; lastTapResp = resp;
+    return resp;
+}
+
+/* /cmd?op=open_fundflow —— 找到首页资金流向卡片，点它最右侧的按钮 */
+static NSData *cmdOpenFundflow(void) {
+    __block BOOL clicked = NO;
+    __block NSString *hitCls = nil;
+    __block int rx = -1, ry = -1, rw = 0, rh = 0;
+
+    runOnMain(^{
+        UIWindow *key = keyWindowNow();
+        if (!key) return;
+        UIView *widget = nil;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:key];
+        int guard = 0;
+        while (stack.count && guard++ < 8000) {
+            UIView *v = [stack lastObject];
+            [stack removeLastObject];
+            if ([NSStringFromClass([v class]) isEqualToString:@"CapitalFlowWidgetView"]) { widget = v; break; }
+            for (UIView *s in v.subviews) [stack addObject:s];
+        }
+        if (!widget) return;
+
+        UIButton *best = nil;
+        CGRect bestRect = CGRectZero;
+        NSMutableArray *st2 = [NSMutableArray arrayWithObject:widget];
+        int g2 = 0;
+        while (st2.count && g2++ < 4000) {
+            UIView *v = [st2 lastObject];
+            [st2 removeLastObject];
+            if ([v isKindOfClass:[UIButton class]]) {
+                CGRect r = CGRectZero;
+                @try { r = [v convertRect:v.bounds toView:key]; } @catch (NSException *e) {}
+                if (!best || r.origin.x > bestRect.origin.x) { best = (UIButton *)v; bestRect = r; }
+            }
+            for (UIView *s in v.subviews) [st2 addObject:s];
+        }
+        if (!best) return;
+        @try {
+            [best sendActionsForControlEvents:UIControlEventTouchUpInside];
+            clicked = YES;
+            hitCls = NSStringFromClass([best class]);
+            rx = (int)bestRect.origin.x; ry = (int)bestRect.origin.y;
+            rw = (int)bestRect.size.width; rh = (int)bestRect.size.height;
+        } @catch (NSException *e) {}
+    });
+
+    if (!clicked) {
+        return jsonResponse(@{ @"code": @(-12), @"msg": @"没找到资金流向入口",
+                               @"hint": @"确认 App 停在首页，且有『资金流向』卡片" });
+    }
+
+    [NSThread sleepForTimeInterval:1.5];
+
+    NSInteger cnt = 0;
+    BOOL hasCurve = NO;
+    [gLock lock];
+    hasCurve = (gCurveLines.count > 0 && gCurveCount > 0);
+    cnt = gCurveCount;
+    [gLock unlock];
+
+    return jsonResponse(@{ @"code": @0, @"opened": @(hasCurve), @"hit": hitCls ?: @"",
+                           @"curve_points": @(cnt),
+                           @"hit_rect": @{ @"x": @(rx), @"y": @(ry), @"w": @(rw), @"h": @(rh) },
+                           @"hint": hasCurve ? @"" : @"已点按钮，但 /curve 仍无数据；可改用 /cmd?op=tap&x=&y= 试另一坐标" });
+}
+
 static NSData *handlePath(NSString *path) {
     NSString *p = path;
     NSRange qr = [path rangeOfString:@"?"];
@@ -2179,7 +2329,9 @@ static NSData *handlePath(NSString *path) {
              "GET /status                    运行状态\n"
              "GET /ui                        当前视图树（诊断）\n"
              "GET /cmd?op=refresh_industry   程序化切到行业 tab 并刷新\n"
-             "GET /cmd?op=switch_tab&name=概念  只切 tab\n",
+             "GET /cmd?op=switch_tab&name=概念  只切 tab\n"
+             "GET /cmd?op=tap&x=408&y=289       按坐标点控件\n"
+             "GET /cmd?op=open_fundflow        打开资金流向页\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -2226,6 +2378,18 @@ static NSData *handlePath(NSString *path) {
                                    @"msg": @"已开始轮扫 5 个周期，约 100 秒后 /multi 返回完整数据" });
         }
         if ([op isEqualToString:@"switch_tab"]) return cmdSwitchTab(tabName);
+        if ([op isEqualToString:@"tap"]) {
+            int tx = -1, ty = -1;
+            for (NSString *kv in [query componentsSeparatedByString:@"&"]) {
+                NSArray *parts = [kv componentsSeparatedByString:@"="];
+                if (parts.count != 2) continue;
+                if ([parts[0] isEqualToString:@"x"]) tx = [parts[1] intValue];
+                if ([parts[0] isEqualToString:@"y"]) ty = [parts[1] intValue];
+            }
+            if (tx < 0 || ty < 0) return jsonResponse(@{ @"code": @(-9), @"msg": @"需要 x 和 y 参数" });
+            return cmdTap(tx, ty);
+        }
+        if ([op isEqualToString:@"open_fundflow"]) return cmdOpenFundflow();
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab" });
     }
 
@@ -2427,7 +2591,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v69 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v70 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2699,14 +2863,17 @@ static void installHooks(void) {
                     if (!ds) {
                         @try { ds = [vc valueForKey:@"dataSource"]; } @catch (NSException *e) {}
                     }
-                    if (ds) {
-                        NSString *pg = pageTagOf(ds);
-                        static NSString *lastPg = nil;
-                        if (!lastPg || ![lastPg isEqualToString:pg]) {
-                            wlog(LOG_CURVE, @"[PAGE] 当前页 = %@", pg);
-                            lastPg = [pg copy];
+                    {
+                        NSString *pg = currentPageTag();
+                        if (!pg.length && ds) pg = pageTagOf(ds);
+                        if (pg.length) {
+                            static NSString *lastPg = nil;
+                            if (!lastPg || ![lastPg isEqualToString:pg]) {
+                                wlog(LOG_CURVE, @"[PAGE] 当前页 = %@", pg);
+                                lastPg = [pg copy];
+                            }
+                            gLastPage = pg;
                         }
-                        gLastPage = pg;
                     }
                     if (looksLikeIndustryDS(ds)) {
                         // v56：全量 dump 降到 20s 一次，免得 4s 采样的日志把 App 拖死
@@ -2780,9 +2947,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v69 周期按 ID 识别 + 数据源校验 + page 标记");
+    wlog(LOG_MET, @"v70 page 按主 tab 精确识别 + /cmd tap / open_fundflow");
 
-    wlog(LOG_MET, @"v69 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v70 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
