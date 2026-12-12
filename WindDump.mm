@@ -31,6 +31,7 @@
 #define LOG_REQ   @"req.log"
 #define LOG_RSP   @"rsp.log"
 #define LOG_MET   @"methods.log"
+#define LOG_HTTP  @"http.log"
 #define HTTP_PORT 18080
 
 static NSMutableArray *gCaptured = nil;
@@ -465,6 +466,35 @@ static void *httpThread(void *arg) {
 
 /* ---------------- 安装 ---------------- */
 
+/* ---------------- v9 新增：类方法表 dump + HTTP 抓取 ---------------- */
+
+static void dumpClassMethods(const char *name) {
+    Class cls = objc_getClass(name);
+    if (!cls) { wlog(LOG_MET, @"===== %s : 未找到 =====", name); return; }
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    NSMutableString *s = [NSMutableString stringWithFormat:@"\n===== %s (%u) =====\n", name, n];
+    for (unsigned int i = 0; i < n; i++)
+        [s appendFormat:@"- %s  [%s]\n", sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i])];
+    if (ms) free(ms);
+    wlog(LOG_MET, @"%@", s);
+}
+
+static IMP oTask1 = NULL, oTask2 = NULL;
+
+static id h_task1(id self, SEL _c, id req, id handler) {
+    @try {
+        NSString *u = [req valueForKey:@"URL"];
+        NSString *m = [req valueForKey:@"HTTPMethod"];
+        wlog(LOG_HTTP, @"HTTPS %@ %@", m ?: @"GET", u ?: @"?");
+    } @catch (NSException *e) {}
+    return oTask1 ? ((id (*)(id, SEL, id, id))oTask1)(self, _c, req, handler) : nil;
+}
+static id h_task2(id self, SEL _c, id url, id handler) {
+    @try { wlog(LOG_HTTP, @"HTTPS GET %@", url); } @catch (NSException *e) {}
+    return oTask2 ? ((id (*)(id, SEL, id, id))oTask2)(self, _c, url, handler) : nil;
+}
+
 static IMP swz(Class cls, const char *selName, IMP newImp) {
     if (!cls) return NULL;
     Method m = class_getInstanceMethod(cls, sel_registerName(selName));
@@ -502,6 +532,20 @@ static void installHooks(void) {
         o10 = swz(cf, "onSpeedUpReceive:responseType:", (IMP)h10);
         o11 = swz(cf, "onSpeedUpConnectReceive:responseType:", (IMP)h11);
         o12 = swz(cf, "onSeclectTabItem:", (IMP)h12);
+    }
+
+    // v9：dump 关键类方法表，找曲线数据入口
+    dumpClassMethods("CapitalFlowWidgetView");
+    dumpClassMethods("MoneyFlowView");
+    dumpClassMethods("MoneyFlowViewController");
+    dumpClassMethods("ZJLXTabBarListViewController");
+
+    // v9：抓 HTTP 请求
+    Class sess = objc_getClass("NSURLSession");
+    if (sess) {
+        oTask1 = swz(sess, "dataTaskWithRequest:completionHandler:", (IMP)h_task1);
+        oTask2 = swz(sess, "dataTaskWithURL:completionHandler:", (IMP)h_task2);
+        wlog(LOG_MET, @"HTTP hook: %s", oTask1 ? "ok" : "fail");
     }
 
     // 起 HTTP 线程
