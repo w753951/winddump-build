@@ -2280,24 +2280,23 @@ static void installHooks(void) {
                                     lastDesc = [desc copy];
                                 }
                                 publishIndustryModel(mrows, curP);
+
+                                // v63：按「当前周期」的填充率补订阅（mrows 在本作用域内）
+                                NSUInteger fv = 0, tv = 0;
+                                for (id rr in mrows) {
+                                    if (![rr isKindOfClass:[NSArray class]]) continue;
+                                    NSArray *ar = (NSArray *)rr;
+                                    tv++;
+                                    BOOL hv = NO;
+                                    for (NSUInteger i = 3; i < ar.count; i++)
+                                        if (stringOfAny(ar[i]).length) { hv = YES; break; }
+                                    if (hv) fv++;
+                                }
+                                if (fv < tv) subscribeAllIndustry(ds);
                             } else if (gModelRowCount == 0) {
                                 wlog(LOG_CURVE, @"[MODEL] collectIndustryFromModel 返回 0 行（cellDict 仍为空）");
                             }
                         } @catch (NSException *e) {}
-                    }
-                    // v63：按「当前周期」的填充率判断是否补订阅（原来用全局值，切周期后永远不补）
-                    if (ds) {
-                        NSUInteger fv = 0, tv = 0;
-                        for (id rr in mrows) {
-                            if (![rr isKindOfClass:[NSArray class]]) continue;
-                            NSArray *ar = (NSArray *)rr;
-                            tv++;
-                            BOOL hv = NO;
-                            for (NSUInteger i = 3; i < ar.count; i++)
-                                if (stringOfAny(ar[i]).length) { hv = YES; break; }
-                            if (hv) fv++;
-                        }
-                        if (fv < tv) subscribeAllIndustry(ds);
                     }
 
                     // v58：扫一次分段控件，找周期入口
