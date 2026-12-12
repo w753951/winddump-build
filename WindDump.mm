@@ -417,6 +417,95 @@ static NSMutableSet *gViewClasses = nil;
 static NSArray *gIndustryRows = nil;
 static NSString *gIndustryTime = nil;
 
+// 自动滚动采集用的状态
+static UIView *gRankView = nil;
+static CGFloat gScrollY = 0;
+static NSMutableDictionary *gScanRowsDict = nil;   // 行首文本 -> 整行
+static int gScanPass = 0;
+static time_t gLastScanTick = 0;
+
+// 找出榜单里内容最长的 UITableView（可滚动的那张）
+static UITableView *findMainTable(id rankView) {
+    NSMutableArray *tables = [NSMutableArray array];
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:rankView];
+    int guard = 0;
+    while (stack.count && guard++ < 6000) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UITableView class]]) [tables addObject:v];
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+    UITableView *best = nil;
+    CGFloat maxH = 0;
+    for (UITableView *tv in tables) {
+        if (tv.contentSize.height > maxH) { maxH = tv.contentSize.height; best = tv; }
+    }
+    return best;
+}
+
+// 一行文本采集并合并（按首列去重）
+static void collectCurrentScreen(id rankView) {
+    @try {
+        NSArray *rows = rebuildTable(rankView);
+        if (!gScanRowsDict) gScanRowsDict = [NSMutableDictionary dictionary];
+        for (NSArray *r in rows) {
+            if (r.count < 2) continue;
+            NSString *key = r[0];
+            if ([key isEqualToString:@"行业名称"]) continue;   // 表头
+            if (!gScanRowsDict[key]) gScanRowsDict[key] = r;
+        }
+    } @catch (NSException *e) {}
+}
+
+// 每次调用滚动一小步
+static BOOL scrollStep(id rankView) {
+    @try {
+        UITableView *tv = findMainTable(rankView);
+        if (!tv) return NO;
+        CGFloat h = tv.bounds.size.height;
+        CGFloat maxOffset = MAX(0.0, tv.contentSize.height - h);
+        if (maxOffset <= 1.0) return NO;
+
+        gScrollY += h * 0.85;
+        if (gScrollY > maxOffset + 5.0) {
+            gScrollY = 0;          // 回到顶部，一轮结束
+            gScanPass++;
+        }
+        CGFloat target = MIN(gScrollY, maxOffset);
+        [tv setContentOffset:CGPointMake(0, target) animated:NO];
+        return YES;
+    } @catch (NSException *e) { return NO; }
+}
+
+// 把累积结果输出
+static void flushScanResults(void) {
+    @try {
+        if (!gScanRowsDict || gScanRowsDict.count == 0) return;
+        NSArray *keys = [[gScanRowsDict allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray *all = [NSMutableArray array];
+        for (NSString *k in keys) [all addObject:gScanRowsDict[k]];
+
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        [gLock lock];
+        gIndustryRows = all;
+        gIndustryTime = [df stringFromDate:[NSDate date]];
+        [gLock unlock];
+
+        NSString *txt = [all componentsJoinedByString:@"\n"];
+        [txt writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_all.txt"]
+              atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        @try {
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:
+                          @{ @"time": gIndustryTime ?: @"", @"rows": all }
+                                                          options:NSJSONWritingPrettyPrinted error:nil];
+            if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry.json"] atomically:YES];
+        } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"[SCAN] 已累积 %lu 行（第 %d 轮）",
+             (unsigned long)all.count, gScanPass);
+    } @catch (NSException *e) {}
+}
+
 // 按 UILabel 的屏幕坐标重建表格行
 static NSArray *rebuildTable(id rankView) {
     NSMutableArray *labels = [NSMutableArray array];
@@ -557,19 +646,7 @@ static void scanViewTreeAuto(UIView *v, int depth) {
 
             // v29：controller 模型层是空的，数据只在 UI 层 —— 直接读 cell 文本
             @try {
-                static time_t lastCell = 0;
-                time_t now3 = time(NULL);
-                if (now3 - lastCell > 3) {
-                    lastCell = now3;
-                    NSString *dump = readTableCellsDump((id)v);
-                    if (dump.length > 10) {
-                        wlog(LOG_CURVE, @"\n[CELLS]\n%@", dump);
-                        @try {
-                            [dump writeToFile:[OUT_DIR stringByAppendingPathComponent:@"list_cells.txt"]
-                                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
-                        } @catch (NSException *e) {}
-                    }
-                }
+                gRankView = (UIView *)v;   // 交给 0.5s 高频定时器滚动采集
             } @catch (NSException *e) {}
         }
         for (UIView *sub in v.subviews) scanViewTreeAuto(sub, depth + 1);
@@ -1382,6 +1459,18 @@ static void installHooks(void) {
         autoScan();
     }];
     wlog(LOG_MET, @"v24 自动扫描已启动（5s 间隔）");
+
+    // v32：每 0.5 秒滚动采集榜单（分屏读完 124 行）
+    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        @try {
+            if (!gRankView) return;
+            collectCurrentScreen((id)gRankView);
+            scrollStep((id)gRankView);
+            static int cnt = 0;
+            if (++cnt % 6 == 0) flushScanResults();
+        } @catch (NSException *e) {}
+    }];
+    wlog(LOG_MET, @"v32 滚动采集已启动（0.5s 间隔）");
 
     wlog(LOG_MET, @"v7 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
