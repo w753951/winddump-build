@@ -244,13 +244,37 @@ static void cacheSubData(id subData, long long rspType) {
 
 static id gMgr = nil;          // v57：SpeedRequestManage 实例，从 hook 里白捡，用来发自己的订阅
 
+// 前置声明（定义在下方工具区）
+static id ivarObjectNamed(id obj, const char *name);
+static NSString *stringOfAny(id v);
+
+// v58：把每次订阅的「指标集合 + 代码数」压成一行，方便看周期切换后的 ID 变化
+static void logSubReq(id a1) {
+    @try {
+        if (!a1 || !object_getClass(a1)) return;
+        id codes = ivarObjectNamed(a1, "WindCodes");
+        id inds  = ivarObjectNamed(a1, "SubArray");
+        if (!inds) return;
+        NSMutableString *s = [NSMutableString string];
+        if ([inds isKindOfClass:[NSArray class]]) {
+            for (id v in (NSArray *)inds) [s appendFormat:@"%@,", stringOfAny(v)];
+        }
+        unsigned long nc = [codes isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)codes count] : 0;
+        id rt = ivarObjectNamed(a1, "requestType");
+        wlog(LOG_REQ, @"[SUBREQ] type=%@ codes=%lu ids=[%@]",
+             stringOfAny(rt), nc, s);
+    } @catch (NSException *e) {}
+}
+
 static IMP o1 = NULL; static void h1(id s, SEL c, id a1) {
     if (!gMgr) gMgr = s;
+    @try { logSubReq(a1); } @catch (NSException *e) {}
     @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest: #####\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o1) ((void (*)(id, SEL, id))o1)(s, c, a1);
 }
 static IMP o2 = NULL; static void h2(id s, SEL c, id a1, BOOL a2) {
     if (!gMgr) gMgr = s;
+    @try { logSubReq(a1); } @catch (NSException *e) {}
     @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest:: (flag=%d) #####\n%@", (int)a2, dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o2) ((void (*)(id, SEL, id, BOOL))o2)(s, c, a1, a2);
 }
@@ -609,6 +633,14 @@ static NSArray *collectIndustryFromModel(id ds) {
                 NSString *name = @"";
                 NSMutableDictionary *byInd = [NSMutableDictionary dictionary];
                 if ([cd isKindOfClass:[NSDictionary class]]) {
+                    // v58：首次把第一个非空 cellDict 的 key 集合打出来，看订阅到底回了哪些指标 ID
+                    static BOOL loggedKeys = NO;
+                    if (!loggedKeys && [(NSDictionary *)cd count]) {
+                        NSMutableString *ks = [NSMutableString string];
+                        for (id k in (NSDictionary *)cd) [ks appendFormat:@"%@,", stringOfAny(k)];
+                        wlog(LOG_CURVE, @"[CELLKEYS] %@ : %@", stringOfAny(code), ks);
+                        loggedKeys = YES;
+                    }
                     for (id k in (NSDictionary *)cd) {
                         id cell = [(NSDictionary *)cd objectForKey:k];
                         NSString *val = cellValueOf(cell);
@@ -729,6 +761,77 @@ static NSArray *rebuildTable(id rankView);   // 前置声明
    所以界面滑下去全是 --。这里拿 sectionWindCodeList 的 124 个代码自己发一次。 */
 
 static int gSubAllTries = 0;
+
+/* ---------------- v58：找周期切换控件（5日/10日/20日/60日） ---------------- */
+
+static NSString *segText(id sg) {
+    if (!sg) return @"?";
+    if ([sg isKindOfClass:[NSString class]]) return sg;
+    const char *names[] = {"title", "_title", "text", "_text", "normalTitle", "_normalTitle",
+                           "name", "_name", "value", "_value", NULL};
+    for (int i = 0; names[i]; i++) {
+        @try {
+            NSString *s = stringOfAny(ivarObjectNamed(sg, names[i]));
+            if (s.length && ![s hasPrefix:@"<"]) return s;
+        } @catch (NSException *e) {}
+    }
+    @try { return [sg description]; } @catch (NSException *e) { return @"?"; }
+}
+
+// 遍历窗口树，把所有分段控件（STSegmentedControl / UISegmentedControl 等）的分段文本打出来
+static void dumpSegments(void) {
+    @try {
+        NSMutableArray *stack = [NSMutableArray array];
+        @try {
+            for (UIWindow *w in [UIApplication sharedApplication].windows) [stack addObject:w];
+        } @catch (NSException *e) { return; }
+        NSMutableSet *seen = [NSMutableSet set];
+        int guard = 0;
+        while (stack.count && guard++ < 5000) {
+            UIView *v = [stack lastObject];
+            [stack removeLastObject];
+            NSString *cn = NSStringFromClass([v class]);
+            if ([cn containsString:@"SegmentedControl"] || [cn containsString:@"SegmentView"]) {
+                NSMutableString *s = [NSMutableString stringWithFormat:@"[SEG] %@", cn];
+                @try {
+                    id idx = [v valueForKey:@"selectedSegmentIndex"];
+                    if (idx) [s appendFormat:@" idx=%@", idx];
+                } @catch (NSException *e) {}
+                @try {
+                    id segs = [v valueForKey:@"segments"];
+                    if ([segs isKindOfClass:[NSArray class]] && [(NSArray *)segs count]) {
+                        [s appendString:@" ["];
+                        for (id sg in (NSArray *)segs) [s appendFormat:@"%@ | ", segText(sg)];
+                        [s appendString:@"]"];
+                    }
+                } @catch (NSException *e) {}
+                if (![seen containsObject:s]) {
+                    [seen addObject:s];
+                    wlog(LOG_CURVE, @"%@", s);
+                }
+            }
+            @try { for (UIView *sub in v.subviews) [stack addObject:sub]; }
+            @catch (NSException *e) {}
+        }
+    } @catch (NSException *e) {}
+}
+
+// 只打印 ivar 名字（不取值，零风险），用来找 period / cycle 之类的字段
+static void dumpIvarNames(const char *clsName) {
+    @try {
+        Class c = objc_getClass(clsName);
+        if (!c) return;
+        NSMutableString *s = [NSMutableString stringWithFormat:@"[IVARS] %s:", clsName];
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList(c, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *nm = ivar_getName(ivs[i]);
+            if (nm) [s appendFormat:@" %s", nm];
+        }
+        if (ivs) free(ivs);
+        wlog(LOG_MET, @"%@", s);
+    } @catch (NSException *e) {}
+}
 
 static void subscribeAllIndustry(id ds) {
     @try {
@@ -1751,7 +1854,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v57 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v58 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -1783,6 +1886,13 @@ static void installHooks(void) {
     dumpClassMethods("MoneyFlowView");
     dumpClassMethods("MoneyFlowViewController");
     dumpClassMethods("ZJLXTabBarListViewController");
+
+    // v58：只打 ivar 名字，找 period / cycle / 周期字段
+    dumpIvarNames("RankListDetailsController");
+    dumpIvarNames("RankListModel");
+    dumpIvarNames("RankListUnitModel");
+    dumpIvarNames("RankListItemModel");
+    dumpIvarNames("RankListCellModel");
 
     // v9：抓 HTTP 请求
     Class sess = objc_getClass("NSURLSession");
@@ -2048,13 +2158,17 @@ static void installHooks(void) {
                     }
                     // v57：App 只订阅首屏 15 个代码，剩下 109 个自己发订阅
                     if (ds && gModelFilled < gModelRowCount) subscribeAllIndustry(ds);
+
+                    // v58：前 3 个周期扫一次分段控件，找「5日 / 10日 / 20日 / 60日」的入口
+                    static int segTick = 0;
+                    if (segTick++ < 3) dumpSegments();
                 } @catch (NSException *e) {}
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v57 主动订阅已就绪（10s 采集；不足 124 行时自己发 MarketSubArgs 全量订阅）");
+    wlog(LOG_MET, @"v58 主动订阅 + 周期探测（10s 采集；扫分段控件找 5/10/20/60 日入口）");
 
-    wlog(LOG_MET, @"v57 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v58 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
