@@ -408,6 +408,43 @@ static id h25(id s, SEL c, long long idx) {
     return r;
 }
 
+static void cacheCurve(id view);
+
+/* ---------------- v24：定时自动扫描，不依赖用户点击 ---------------- */
+
+static void scanViewTreeAuto(UIView *v, int depth) {
+    if (!v || depth > 9) return;
+    @try {
+        const char *cn = object_getClassName(v);
+        // 曲线宿主
+        if (strcmp(cn, "MoneyFlowMoneyFlowView") == 0) {
+            cacheCurve((id)v);
+        }
+        // 「行业/概念」板块视图
+        else if (strcmp(cn, "IndustryAndConceptCapsuleView") == 0) {
+            @try {
+                NSNumber *up = [v valueForKey:@"hasGetUpData"];
+                if (up && [up boolValue]) {
+                    static int capN = 0;
+                    if (capN++ % 12 == 0) {   // 降频，避免日志爆炸
+                        wlog(LOG_CURVE, @"[AUTO] Capsule 已拿到数据");
+                    }
+                }
+            } @catch (NSException *e) {}
+        }
+        for (UIView *sub in v.subviews) scanViewTreeAuto(sub, depth + 1);
+    } @catch (NSException *e) {}
+}
+
+static void autoScan(void) {
+    @try {
+        @autoreleasepool {
+            NSArray *wins = [[UIApplication sharedApplication] windows];
+            for (UIWindow *w in wins) scanViewTreeAuto(w, 0);
+        }
+    } @catch (NSException *e) {}
+}
+
 /* ---------------- v22：曲线数据结构化缓存 ---------------- */
 
 static NSArray *gCurveLines = nil;   // [{name, points:[{x,y}]}, ...]
@@ -1137,6 +1174,12 @@ static void installHooks(void) {
     pthread_t th;
     pthread_create(&th, NULL, httpThread, NULL);
     pthread_detach(th);
+
+    // v24：每 5 秒自动扫描视图树，不依赖用户点击
+    [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *t) {
+        autoScan();
+    }];
+    wlog(LOG_MET, @"v24 自动扫描已启动（5s 间隔）");
 
     wlog(LOG_MET, @"v7 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
