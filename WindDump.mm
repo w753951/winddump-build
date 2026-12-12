@@ -605,7 +605,8 @@ static NSString *cellValueOf(id cell) {
 
 // 一次遍历 unitModelByCodeDict → sectionItem → indicatorCellDict，返回 124 行
 // 行格式：[名称, 代码, 指标0值, 指标1值, ...]（指标顺序 = ds.indicatorList）
-static void ensureProbeIds(void);   // v61 前置声明
+static NSArray *gProbeIds;          // v61 前置声明
+static void ensureProbeIds(void);
 static NSArray *collectIndustryFromModel(id ds) {
     NSMutableArray *rows = [NSMutableArray array];
     @try {
@@ -679,7 +680,7 @@ static NSArray *collectIndustryFromModel(id ds) {
 }
 
 // 模型层结果落盘 + 覆盖 /industry 数据源（v59：按周期隔离累积）
-static NSArray *gProbeIds = nil;                    // v61：固定输出列（含探测区间）
+// gProbeIds 在 collectIndustryFromModel 之前已定义（v61 前置声明处）
 static NSMutableDictionary *gAccumByPeriod = nil;   // @(period) -> {code: row}
 
 static void ensureProbeIds(void) {
