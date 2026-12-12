@@ -448,9 +448,8 @@ static BOOL scrollStep(id rankView) {
 
         NSInteger maxRows = 0;
         for (UITableView *tv in tables) {
-            NSInteger total = 0;
             NSInteger secs = [tv numberOfSections];
-            for (NSInteger s = 0; s < secs; s++) total += [tv numberOfRowsInSection:s];
+            NSInteger total = secs;   // 该表格每个 section 就是一行
             if (total > maxRows) maxRows = total;
         }
         if (maxRows <= 0) return NO;
@@ -460,19 +459,16 @@ static BOOL scrollStep(id rankView) {
 
         for (UITableView *tv in tables) {
             NSInteger secs = [tv numberOfSections];
-            NSInteger total = 0;
-            for (NSInteger s = 0; s < secs; s++) total += [tv numberOfRowsInSection:s];
-            if (total <= 0) continue;
-            NSInteger target = MIN(gCurRow, total - 1);
-            // 换算到 section/row
-            NSInteger acc = 0, ts = 0, tr = 0;
-            for (NSInteger s = 0; s < secs; s++) {
-                NSInteger rs = [tv numberOfRowsInSection:s];
-                if (acc + rs > target) { ts = s; tr = target - acc; break; }
-                acc += rs;
+            if (secs <= 0) continue;
+            NSInteger target = MIN(gCurRow, secs - 1);
+            // 每行是一个 section，row 固定 0
+            if ([tv numberOfRowsInSection:target] > 0) {
+                [tv scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:target]
+                            atScrollPosition:UITableViewScrollPositionTop animated:NO];
+            } else {
+                CGRect r = [tv rectForSection:target];
+                [tv setContentOffset:CGPointMake(0, r.origin.y) animated:NO];
             }
-            [tv scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:tr inSection:ts]
-                        atScrollPosition:UITableViewScrollPositionTop animated:NO];
         }
         return YES;
     } @catch (NSException *e) { return NO; }
@@ -593,7 +589,8 @@ static NSArray *rebuildTable(id rankView) {
     double curY = -1e9;
     for (NSDictionary *d in all) {
         double y = [d[@"y"] doubleValue];
-        if (fabs(y - curY) > 2.0) {
+        // 行高 50，同一行的名称/代码/数值 y 差可达 28，容差要放大
+        if (fabs(y - curY) > 30.0) {
             if (curGroup) [grouped addObject:curGroup];
             curGroup = [NSMutableArray array];
             curY = y;
@@ -604,8 +601,11 @@ static NSArray *rebuildTable(id rankView) {
 
     NSMutableArray *out = [NSMutableArray array];
     for (NSArray *g in grouped) {
+        // 行内先按 x 排，x 相同再按 y 排（名称在代码上方）
         NSArray *sorted = [g sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            return [a[@"x"] compare:b[@"x"]];
+            NSComparisonResult r = [a[@"x"] compare:b[@"x"]];
+            if (r != NSOrderedSame) return r;
+            return [a[@"y"] compare:b[@"y"]];
         }];
         NSMutableArray *texts = [NSMutableArray array];
         for (NSDictionary *d in sorted) [texts addObject:d[@"t"]];
