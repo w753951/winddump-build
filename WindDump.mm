@@ -497,6 +497,7 @@ static NSMutableSet *gViewClasses = nil;
 static NSArray *gIndustryRows = nil;
 static NSString *gIndustryTime = nil;
 static int gModelRowCount = 0;            // v54：模型层拿到的行数（0 = 还没成功）
+static int gModelFilled = 0;              // v56：其中真正有数值的行数
 
 /* ---------------- v54：直接从模型树取行业榜数值（不依赖读屏） ---------------- */
 
@@ -634,44 +635,82 @@ static NSArray *collectIndustryFromModel(id ds) {
 }
 
 // 模型层结果落盘 + 覆盖 /industry 数据源
+static NSMutableDictionary *gModelAccum = nil;   // v56：code -> 行，跨屏累积（新值非空才覆盖）
+
 static void publishIndustryModel(NSArray *rows) {
     if (!rows.count) return;
     @try {
-        NSMutableArray *clean = [NSMutableArray array];
+        if (!gModelAccum) gModelAccum = [NSMutableDictionary dictionary];
+        NSUInteger ncol = 2;
+
+        // 1) 累积：滚动时不同屏的行互相补齐；空值绝不覆盖已有数值
         for (id r in rows) {
             if (![r isKindOfClass:[NSArray class]]) continue;
-            BOOL hasAny = NO;
-            for (NSUInteger i = 2; i < [(NSArray *)r count]; i++) {
-                if ([stringOfAny(((NSArray *)r)[i]) length]) { hasAny = YES; break; }
+            NSArray *nr = (NSArray *)r;
+            if (nr.count < 2) continue;
+            if (nr.count > ncol) ncol = nr.count;
+            NSString *code = stringOfAny(nr[1]);
+            if (!code.length) continue;
+            NSMutableArray *acc = gModelAccum[code];
+            if (!acc) { gModelAccum[code] = [NSMutableArray arrayWithArray:nr]; continue; }
+            for (NSUInteger i = 0; i < nr.count; i++) {
+                NSString *nv = stringOfAny(nr[i]);
+                if (!nv.length) continue;
+                while (acc.count <= i) [acc addObject:@""];
+                acc[i] = nv;
             }
-            if (hasAny) [clean addObject:r];
         }
-        if (!clean.count) return;
 
-        // v55：滚动补全进度（cellDict 只在行被渲染后才填，所以要滚着看它涨）
-        static int lastClean = -1;
-        if ((int)clean.count != lastClean) {
-            wlog(LOG_CURVE, @"[MODEL] unit=%lu 有值=%lu",
-                 (unsigned long)rows.count, (unsigned long)clean.count);
-            lastClean = (int)clean.count;
+        // 2) 按 unit 顺序输出 —— 一个板块都不能少
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:rows.count];
+        NSUInteger filled = 0;
+        for (id r in rows) {
+            if (![r isKindOfClass:[NSArray class]]) continue;
+            NSArray *nr = (NSArray *)r;
+            NSString *code = nr.count >= 2 ? stringOfAny(nr[1]) : @"";
+            NSArray *acc = gModelAccum[code];
+            NSString *name = acc.count ? stringOfAny(acc[0]) : @"";
+            if (!name.length && nr.count) name = stringOfAny(nr[0]);
+            NSMutableArray *row = [NSMutableArray arrayWithCapacity:ncol];
+            [row addObject:name.length ? name : code];
+            [row addObject:code];
+            BOOL hasVal = NO;
+            for (NSUInteger i = 2; i < ncol; i++) {
+                NSString *v = (acc.count > i) ? stringOfAny(acc[i]) : @"";
+                [row addObject:v];
+                if (i >= 3 && v.length) hasVal = YES;
+            }
+            if (hasVal) filled++;
+            [out addObject:row];
         }
+        if (!out.count) return;
 
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss";
         NSString *t = [df stringFromDate:[NSDate date]];
         [gLock lock];
-        gIndustryRows = clean;
+        gIndustryRows = out;
         gIndustryTime = t;
-        gModelRowCount = (int)clean.count;
+        gModelRowCount = (int)out.count;
+        gModelFilled = (int)filled;
         [gLock unlock];
 
+        // 滚动补全进度（cellDict 只在行被渲染后才填，所以看这个数往上爬）
+        static int lastFilled = -1;
+        if ((int)filled != lastFilled) {
+            wlog(LOG_CURVE, @"[MODEL] unit=%lu 有值=%lu",
+                 (unsigned long)out.count, (unsigned long)filled);
+            lastFilled = (int)filled;
+        }
+
         NSMutableString *txt = [NSMutableString string];
-        for (NSArray *r in clean) [txt appendFormat:@"%@\n", [r componentsJoinedByString:@" | "]];
+        for (NSArray *r in out) [txt appendFormat:@"%@\n", [r componentsJoinedByString:@" | "]];
         [txt writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.txt"]
               atomically:YES encoding:NSUTF8StringEncoding error:nil];
         NSData *jd = [NSJSONSerialization dataWithJSONObject:
                       @{ @"time": t ?: @"", @"source": @"model",
-                         @"headers": @[@"行业名称", @"代码"], @"rows": clean }
+                         @"count": @(out.count), @"filled": @(filled),
+                         @"headers": @[@"行业名称", @"代码"], @"rows": out }
                                                     options:NSJSONWritingPrettyPrinted error:nil];
         if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.json"] atomically:YES];
     } @catch (NSException *e) {}
@@ -716,7 +755,7 @@ static BOOL scrollStep(id rankView) {
         }
         if (maxRows <= 0) return NO;
 
-        gCurRow += 6;   // v55：每步滚 6 行，124 行约 21 步 ≈ 32 秒走完一轮
+        gCurRow += 15;  // v56：每步滚一屏（约 15 行），124 行 9 步 ≈ 36 秒
         if (gCurRow >= maxRows) { gCurRow = 0; gScanPass++; }
 
         for (UITableView *tv in tables) {
@@ -1494,6 +1533,7 @@ static NSData *handlePath(NSString *path) {
         NSArray *rows = gIndustryRows;
         NSString *t = gIndustryTime;
         int model = gModelRowCount;
+        int filled = gModelFilled;
         [gLock unlock];
         if (!rows) {
             return jsonResponse(@{ @"code": @(-4),
@@ -1501,7 +1541,8 @@ static NSData *handlePath(NSString *path) {
         }
         return jsonResponse(@{ @"code": @0, @"time": t ?: @"",
                                @"source": model ? @"model" : @"screen",
-                               @"count": @(rows.count), @"rows": rows });
+                               @"count": @(rows.count), @"filled": @(filled),
+                               @"rows": rows });
     }
 
     if ([p isEqualToString:@"/curve"]) {
@@ -1669,7 +1710,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v55 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v56 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -1843,9 +1884,7 @@ static void installHooks(void) {
             tick++;
             if (!gRankView) return;
             collectCurrentScreen((id)gRankView);
-            if (tick % 3 == 0) {  // v55：恢复滚动，1.5s 一步——只有渲染过的行 cellDict 才有值
-                scrollStep((id)gRankView);
-            }
+            // 采集 + 滚动已合并到下面的 tick%8（4s）分支，这里不再单独滚动
             if (tick % 10 == 0) {         // 5s 输出一次
                 flushScanResults();
             }
@@ -1927,7 +1966,7 @@ static void installHooks(void) {
                 } @catch (NSException *e) {}
             }
             // v46：直接从 controller 取 rankListDataSource（RankListModel）并 dump
-            if (tick % 20 == 0) {         // 10s 一次
+            if (tick % 8 == 0) {          // v56：4s 一次，采一屏 + 滚一屏，边滚边累积
                 @try {
                     id vc = [gRankView valueForKey:@"viewController"];
                     if (!vc) vc = gRankView;
@@ -1937,13 +1976,17 @@ static void installHooks(void) {
                         @try { ds = [vc valueForKey:@"dataSource"]; } @catch (NSException *e) {}
                     }
                     if (ds) {
-                        NSString *d = dumpObjectFull(ds);
-                        wlog(LOG_CURVE, @"\n[RLM] rankListDataSource = %s\n%@",
-                             object_getClassName(ds), d);
-                        @try {
-                            [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"ranklistmodel.txt"]
-                               atomically:YES encoding:NSUTF8StringEncoding error:nil];
-                        } @catch (NSException *e) {}
+                        // v56：全量 dump 降到 20s 一次，免得 4s 采样的日志把 App 拖死
+                        static int rlmTick = 0;
+                        if (rlmTick++ % 5 == 0) {
+                            NSString *d = dumpObjectFull(ds);
+                            wlog(LOG_CURVE, @"\n[RLM] rankListDataSource = %s\n%@",
+                                 object_getClassName(ds), d);
+                            @try {
+                                [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"ranklistmodel.txt"]
+                                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                            } @catch (NSException *e) {}
+                        }
 
                         // v54：从模型树直接取 124 行 × 全指标，不依赖读屏
                         @try {
@@ -1962,13 +2005,15 @@ static void installHooks(void) {
                             }
                         } @catch (NSException *e) {}
                     }
+                    // v56：采完这一屏立刻滚一屏，边滚边累积，直到 124 行全有值
+                    if (gModelFilled < gModelRowCount) scrollStep((id)gRankView);
                 } @catch (NSException *e) {}
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v55 滚动采集已启动（1.5s/步，步长 6 行，124 行约 32s 一轮）");
+    wlog(LOG_MET, @"v56 滚动采集已启动（4s 采一屏 + 滚一屏，124 行约 40s 补满）");
 
-    wlog(LOG_MET, @"v55 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v56 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
