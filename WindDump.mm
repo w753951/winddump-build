@@ -670,16 +670,52 @@ static NSArray *collectIndustryFromModel(id ds) {
     return rows;
 }
 
-// 模型层结果落盘 + 覆盖 /industry 数据源
-static NSMutableDictionary *gModelAccum = nil;   // v56：code -> 行，跨屏累积（新值非空才覆盖）
+// 模型层结果落盘 + 覆盖 /industry 数据源（v59：按周期隔离累积）
+static NSMutableDictionary *gAccumByPeriod = nil;   // @(period) -> {code: row}
+static NSMutableDictionary *gPeriodRows = nil;      // @(period) -> NSArray rows
+static NSMutableArray      *gPeriodNames = nil;     // [周期名]，从分段控件读
 
-static void publishIndustryModel(NSArray *rows) {
+static void writeIndustryMulti(void) {
+    @try {
+        if (!gPeriodRows || !gPeriodRows.count) return;
+        NSMutableArray *periods = [NSMutableArray array];
+        NSArray *keys = [[gPeriodRows allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSNumber *k in keys) {
+            NSArray *rows = gPeriodRows[k];
+            int idx = [k intValue];
+            NSString *nm = (gPeriodNames && (NSUInteger)idx < gPeriodNames.count)
+                         ? gPeriodNames[idx]
+                         : [NSString stringWithFormat:@"period%d", idx];
+            NSUInteger filled = 0;
+            for (NSArray *r in rows) {
+                BOOL hv = NO;
+                for (NSUInteger i = 3; i < r.count; i++) if (stringOfAny(r[i]).length) { hv = YES; break; }
+                if (hv) filled++;
+            }
+            [periods addObject:@{ @"index": @(idx), @"name": nm ?: @"",
+                                  @"count": @(rows.count), @"filled": @(filled), @"rows": rows }];
+        }
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:
+                      @{ @"time": [df stringFromDate:[NSDate date]],
+                         @"source": @"model", @"periods": periods }
+                                                    options:NSJSONWritingPrettyPrinted error:nil];
+        if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_multi.json"] atomically:YES];
+        wlog(LOG_CURVE, @"[MULTI] 已写 industry_multi.json，周期数=%lu", (unsigned long)periods.count);
+    } @catch (NSException *e) {}
+}
+
+static void publishIndustryModel(NSArray *rows, int period) {
     if (!rows.count) return;
     @try {
-        if (!gModelAccum) gModelAccum = [NSMutableDictionary dictionary];
+        if (!gAccumByPeriod) gAccumByPeriod = [NSMutableDictionary dictionary];
+        if (!gPeriodRows) gPeriodRows = [NSMutableDictionary dictionary];
+        NSMutableDictionary *accum = gAccumByPeriod[@(period)];
+        if (!accum) { accum = [NSMutableDictionary dictionary]; gAccumByPeriod[@(period)] = accum; }
         NSUInteger ncol = 2;
 
-        // 1) 累积：滚动时不同屏的行互相补齐；空值绝不覆盖已有数值
+        // 1) 累积：同一周期内不同屏互相补齐；空值绝不覆盖已有数值
         for (id r in rows) {
             if (![r isKindOfClass:[NSArray class]]) continue;
             NSArray *nr = (NSArray *)r;
@@ -687,8 +723,8 @@ static void publishIndustryModel(NSArray *rows) {
             if (nr.count > ncol) ncol = nr.count;
             NSString *code = stringOfAny(nr[1]);
             if (!code.length) continue;
-            NSMutableArray *acc = gModelAccum[code];
-            if (!acc) { gModelAccum[code] = [NSMutableArray arrayWithArray:nr]; continue; }
+            NSMutableArray *acc = accum[code];
+            if (!acc) { accum[code] = [NSMutableArray arrayWithArray:nr]; continue; }
             for (NSUInteger i = 0; i < nr.count; i++) {
                 NSString *nv = stringOfAny(nr[i]);
                 if (!nv.length) continue;
@@ -704,7 +740,7 @@ static void publishIndustryModel(NSArray *rows) {
             if (![r isKindOfClass:[NSArray class]]) continue;
             NSArray *nr = (NSArray *)r;
             NSString *code = nr.count >= 2 ? stringOfAny(nr[1]) : @"";
-            NSArray *acc = gModelAccum[code];
+            NSArray *acc = accum[code];
             NSString *name = acc.count ? stringOfAny(acc[0]) : @"";
             if (!name.length && nr.count) name = stringOfAny(nr[0]);
             NSMutableArray *row = [NSMutableArray arrayWithCapacity:ncol];
@@ -724,31 +760,40 @@ static void publishIndustryModel(NSArray *rows) {
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss";
         NSString *t = [df stringFromDate:[NSDate date]];
-        [gLock lock];
-        gIndustryRows = out;
-        gIndustryTime = t;
-        gModelRowCount = (int)out.count;
-        gModelFilled = (int)filled;
-        [gLock unlock];
+        gPeriodRows[@(period)] = out;
 
-        // 滚动补全进度（cellDict 只在行被渲染后才填，所以看这个数往上爬）
-        static int lastFilled = -1;
-        if ((int)filled != lastFilled) {
-            wlog(LOG_CURVE, @"[MODEL] unit=%lu 有值=%lu",
-                 (unsigned long)out.count, (unsigned long)filled);
-            lastFilled = (int)filled;
+        if (period == 0) {
+            [gLock lock];
+            gIndustryRows = out;
+            gIndustryTime = t;
+            gModelRowCount = (int)out.count;
+            gModelFilled = (int)filled;
+            [gLock unlock];
         }
 
+        wlog(LOG_CURVE, @"[MODEL] period=%d unit=%lu 有值=%lu",
+             period, (unsigned long)out.count, (unsigned long)filled);
+
+        NSString *fn = [NSString stringWithFormat:@"industry_p%d", period];
         NSMutableString *txt = [NSMutableString string];
         for (NSArray *r in out) [txt appendFormat:@"%@\n", [r componentsJoinedByString:@" | "]];
-        [txt writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.txt"]
+        [txt writeToFile:[OUT_DIR stringByAppendingPathComponent:[fn stringByAppendingString:@".txt"]]
               atomically:YES encoding:NSUTF8StringEncoding error:nil];
         NSData *jd = [NSJSONSerialization dataWithJSONObject:
-                      @{ @"time": t ?: @"", @"source": @"model",
-                         @"count": @(out.count), @"filled": @(filled),
-                         @"headers": @[@"行业名称", @"代码"], @"rows": out }
+                      @{ @"time": t ?: @"", @"source": @"model", @"period": @(period),
+                         @"count": @(out.count), @"filled": @(filled), @"rows": out }
                                                     options:NSJSONWritingPrettyPrinted error:nil];
-        if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.json"] atomically:YES];
+        if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:[fn stringByAppendingString:@".json"]]
+                     atomically:YES];
+
+        if (period == 0) {
+            NSMutableString *t2 = [NSMutableString string];
+            for (NSArray *r in out) [t2 appendFormat:@"%@\n", [r componentsJoinedByString:@" | "]];
+            [t2 writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.txt"]
+                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"industry_model.json"] atomically:YES];
+        }
+        writeIndustryMulti();
     } @catch (NSException *e) {}
 }
 
@@ -762,7 +807,11 @@ static NSArray *rebuildTable(id rankView);   // 前置声明
 
 static int gSubAllTries = 0;
 
-/* ---------------- v58：找周期切换控件（5日/10日/20日/60日） ---------------- */
+/* ---------------- v58/v59：找周期切换控件（当日实时 / 5日 / 10日 / 20日 / 60日） ---------------- */
+
+static id   gPeriodSeg  = nil;    // 周期分段控件
+static int  gPeriodStep = 0;      // 扫描步数，0..10
+static BOOL gPeriodDone = NO;
 
 static NSString *segText(id sg) {
     if (!sg) return @"?";
@@ -809,6 +858,20 @@ static void dumpSegments(void) {
                     [seen addObject:s];
                     wlog(LOG_CURVE, @"%@", s);
                 }
+                // v59：认领周期控件（分段里有「5日 / 10日 / 20日 / 60日」的那个）
+                if (!gPeriodSeg && ([s containsString:@"5日"] || [s containsString:@"10日"]
+                                    || [s containsString:@"20日"] || [s containsString:@"60日"])) {
+                    gPeriodSeg = v;
+                    NSMutableArray *names = [NSMutableArray array];
+                    @try {
+                        id segs = [v valueForKey:@"segments"];
+                        if ([segs isKindOfClass:[NSArray class]])
+                            for (id sg in (NSArray *)segs) [names addObject:segText(sg)];
+                    } @catch (NSException *e) {}
+                    if (names.count) gPeriodNames = names;
+                    wlog(LOG_CURVE, @"[PERIOD] 认领周期控件，%lu 段: %@",
+                         (unsigned long)names.count, [names componentsJoinedByString:@" | "]);
+                }
             }
             @try { for (UIView *sub in v.subviews) [stack addObject:sub]; }
             @catch (NSException *e) {}
@@ -830,6 +893,39 @@ static void dumpIvarNames(const char *clsName) {
         }
         if (ivs) free(ivs);
         wlog(LOG_MET, @"%@", s);
+    } @catch (NSException *e) {}
+}
+
+// v59：每 10 秒切一个周期，切完让采集跟上去，5 个周期走两圈（100 秒）
+static void drivePeriodSweep(void) {
+    @try {
+        if (!gPeriodSeg || gPeriodDone) return;
+        if (gPeriodStep >= 10) {
+            gPeriodDone = YES;
+            // 扫描结束，切回「当日实时」，别把用户界面留在别的周期上
+            @try {
+                [gPeriodSeg setValue:@(0) forKey:@"selectedSegmentIndex"];
+                if ([gPeriodSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
+                    [gPeriodSeg sendActionsForControlEvents:UIControlEventValueChanged];
+            } @catch (NSException *e) {}
+            wlog(LOG_CURVE, @"[PERIOD] 扫描完成，已切回 0");
+            writeIndustryMulti();
+            return;
+        }
+        int target = gPeriodStep % 5;
+        int cur = 0;
+        @try { cur = [[gPeriodSeg valueForKey:@"selectedSegmentIndex"] intValue]; } @catch (NSException *e) { return; }
+        if (cur != target) {
+            @try {
+                [gPeriodSeg setValue:@(target) forKey:@"selectedSegmentIndex"];
+                if ([gPeriodSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
+                    [gPeriodSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                wlog(LOG_CURVE, @"[PERIOD] 切到 %d（原 %d）", target, cur);
+            } @catch (NSException *e) {
+                wlog(LOG_CURVE, @"[PERIOD] 切换失败: %@", e.reason);
+            }
+        }
+        gPeriodStep++;
     } @catch (NSException *e) {}
 }
 
@@ -1854,7 +1950,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v58 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v59 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2150,7 +2246,12 @@ static void installHooks(void) {
                                     if (first) wlog(LOG_CURVE, @"[MODEL] 首行 = %@",
                                                     [first componentsJoinedByString:@" | "]);
                                 }
-                                publishIndustryModel(mrows);
+                                int curP = 0;
+                                if (gPeriodSeg) {
+                                    @try { curP = [[gPeriodSeg valueForKey:@"selectedSegmentIndex"] intValue]; }
+                                    @catch (NSException *e) {}
+                                }
+                                publishIndustryModel(mrows, curP);
                             } else if (gModelRowCount == 0) {
                                 wlog(LOG_CURVE, @"[MODEL] collectIndustryFromModel 返回 0 行（cellDict 仍为空）");
                             }
@@ -2159,16 +2260,18 @@ static void installHooks(void) {
                     // v57：App 只订阅首屏 15 个代码，剩下 109 个自己发订阅
                     if (ds && gModelFilled < gModelRowCount) subscribeAllIndustry(ds);
 
-                    // v58：前 3 个周期扫一次分段控件，找「5日 / 10日 / 20日 / 60日」的入口
+                    // v58：扫一次分段控件，找周期入口
                     static int segTick = 0;
-                    if (segTick++ < 3) dumpSegments();
+                    if (segTick++ < 2) dumpSegments();
+                    // v59：找到周期控件后自动 5 个周期轮扫
+                    drivePeriodSweep();
                 } @catch (NSException *e) {}
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v58 主动订阅 + 周期探测（10s 采集；扫分段控件找 5/10/20/60 日入口）");
+    wlog(LOG_MET, @"v59 多周期采集（当日/5日/10日/20日/60日，自动轮扫 100 秒）");
 
-    wlog(LOG_MET, @"v58 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v59 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
