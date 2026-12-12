@@ -936,6 +936,7 @@ static void drivePeriodSweep(void) {
                 [gPeriodSeg setValue:@(target) forKey:@"selectedSegmentIndex"];
                 if ([gPeriodSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
                     [gPeriodSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                gSubAllTries = 0;   // v63：换周期重新允许补订阅
                 wlog(LOG_CURVE, @"[PERIOD] 切到 %d（原 %d）", target, cur);
             } @catch (NSException *e) {
                 wlog(LOG_CURVE, @"[PERIOD] 切换失败: %@", e.reason);
@@ -948,7 +949,7 @@ static void drivePeriodSweep(void) {
 static void subscribeAllIndustry(id ds) {
     @try {
         if (!gMgr) return;
-        if (gSubAllTries >= 6) return;
+        if (gSubAllTries >= 40) return;
         id codeList = ivarObjectNamed(ds, "sectionWindCodeList");
         id indList  = ivarObjectNamed(ds, "indicatorList");
         if (![codeList isKindOfClass:[NSArray class]] || [(NSArray *)codeList count] == 0) return;
@@ -1966,7 +1967,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v62 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v63 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2284,8 +2285,20 @@ static void installHooks(void) {
                             }
                         } @catch (NSException *e) {}
                     }
-                    // v57：App 只订阅首屏 15 个代码，剩下 109 个自己发订阅
-                    if (ds && gModelFilled < gModelRowCount) subscribeAllIndustry(ds);
+                    // v63：按「当前周期」的填充率判断是否补订阅（原来用全局值，切周期后永远不补）
+                    if (ds) {
+                        NSUInteger fv = 0, tv = 0;
+                        for (id rr in mrows) {
+                            if (![rr isKindOfClass:[NSArray class]]) continue;
+                            NSArray *ar = (NSArray *)rr;
+                            tv++;
+                            BOOL hv = NO;
+                            for (NSUInteger i = 3; i < ar.count; i++)
+                                if (stringOfAny(ar[i]).length) { hv = YES; break; }
+                            if (hv) fv++;
+                        }
+                        if (fv < tv) subscribeAllIndustry(ds);
+                    }
 
                     // v58：扫一次分段控件，找周期入口
                     static int segTick = 0;
@@ -2296,9 +2309,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v62 周期轮扫（每周期停 30 秒）+ 按周期 indicatorList 输出");
+    wlog(LOG_MET, @"v63 周期轮扫 + 每周期独立补订阅（修 filled 判据）");
 
-    wlog(LOG_MET, @"v62 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v63 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
