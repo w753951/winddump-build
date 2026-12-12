@@ -1,0 +1,44 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile WindDump.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -dynamiclib -fobjc-arc -O2 \
+            -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" \
+            -framework Foundation -framework UIKit \
+            -undefined dynamic_lookup \
+            -install_name @executable_path/WindDump.dylib \
+            WindDump.mm -o WindDump.dylib
+          ls -lh WindDump.dylib
+          file WindDump.dylib || true
+
+      - name: Ad-hoc sign
+        run: |
+          brew install ldid 2>/dev/null || true
+          ldid -S WindDump.dylib 2>/dev/null && echo "signed" || echo "sign skipped"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: WindDump-dylib
+          path: WindDump.dylib
+          if-no-files-found: error
