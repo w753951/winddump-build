@@ -396,8 +396,43 @@ static void h24(id s, SEL c, id a1) {
 
 // 取子控制器
 static id h25(id s, SEL c, long long idx) {
-    @try { wlog(LOG_CURVE, @"[ZJLX] getDetailController: %lld", idx); } @catch (NSException *e) {}
-    return o25 ? ((id (*)(id, SEL, long long))o25)(s, c, idx) : nil;
+    id r = o25 ? ((id (*)(id, SEL, long long))o25)(s, c, idx) : nil;
+    @try {
+        wlog(LOG_CURVE, @"[ZJLX] getDetailController: %lld → %s",
+             idx, r ? object_getClassName(r) : "nil");
+        @try {
+            [dumpObjectFull(r) writeToFile:[OUT_DIR stringByAppendingPathComponent:@"detail.txt"]
+                                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    return r;
+}
+
+/* ---------------- v13：CaptialFlowViewController（注意官方拼写） ---------------- */
+
+static IMP o26=NULL,o27=NULL,o28=NULL;
+
+static void h26(id s, SEL c) {
+    @try { wlog(LOG_CURVE, @"\n[CFVC] viewDidLoad"); } @catch (NSException *e) {}
+    if (o26) ((void (*)(id, SEL))o26)(s, c);
+}
+static void h27(id s, SEL c, BOOL animated) {
+    @try {
+        wlog(LOG_CURVE, @"\n########## [CFVC] viewWillAppear ##########");
+        wlog(LOG_CURVE, @"%@", dumpObjectFull(s));
+    } @catch (NSException *e) {}
+    if (o27) ((void (*)(id, SEL, BOOL))o27)(s, c, animated);
+}
+// 通用带参方法（可能是数据回调）
+static void h28(id s, SEL c, id a1) {
+    @try {
+        wlog(LOG_CURVE, @"\n[CFVC %@] %@", NSStringFromSelector(c), dumpObjectFull(a1));
+        @try {
+            [dumpObjectFull(a1) writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.txt"]
+                                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o28) ((void (*)(id, SEL, id))o28)(s, c, a1);
 }
 
 /* ---------------- 本机 IP ---------------- */
@@ -716,6 +751,17 @@ static void installHooks(void) {
         o25 = swz(zjlx, "getDetailController:", (IMP)h25);
         wlog(LOG_MET, @"v12 ZJLX: msg=%d head=%d detail=%d",
              o23 != NULL, o24 != NULL, o25 != NULL);
+    }
+
+    // v13：CaptialFlowViewController（官方拼写 Captial）
+    dumpClassMethods("CaptialFlowViewController");
+    dumpClassMethods("CapitalFlowView");
+    dumpClassMethods("FundTrendLineView");
+    Class cfvc = objc_getClass("CaptialFlowViewController");
+    if (cfvc) {
+        o26 = swz(cfvc, "viewDidLoad", (IMP)h26);
+        o27 = swz(cfvc, "viewWillAppear:", (IMP)h27);
+        wlog(LOG_MET, @"v13 CFVC: didLoad=%d willAppear=%d", o26 != NULL, o27 != NULL);
     }
 
     // 起 HTTP 线程
