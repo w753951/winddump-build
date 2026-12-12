@@ -418,6 +418,13 @@ static void dumpViewTree(UIView *v, int depth, NSMutableString *out) {
         [out appendFormat:@"%@%s  %s\n", pad,
             object_getClassName(v),
             NSStringFromCGRect(v.frame).UTF8String];
+        // v17：曲线候选视图 —— 直接把它的数据掏出来
+        if (strcmp(object_getClassName(v), "IndustryAndConceptCapsuleView") == 0) {
+            NSString *d = dumpObjectFull(v);
+            wlog(LOG_CURVE, @"\n========== CAPSULE 实例数据 ==========\n%@", d);
+            [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"capsule.txt"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
         for (UIView *sub in v.subviews) dumpViewTree(sub, depth + 1, out);
     } @catch (NSException *e) {}
 }
@@ -904,6 +911,10 @@ static void installHooks(void) {
         wlog(LOG_MET, @"v15 MFVC: set=%d didLoad=%d head=%d",
              o33!=NULL, o34!=NULL, o35!=NULL);
     }
+
+    // v17：dump 曲线候选类的方法表
+    dumpClassMethods("IndustryAndConceptCapsuleView");
+    dumpClassMethods("IndexCapsuleView");
 
     // 起 HTTP 线程
     pthread_t th;
