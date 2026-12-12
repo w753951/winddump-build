@@ -415,6 +415,51 @@ static void cacheCapsule(id view);
 
 static NSMutableSet *gViewClasses = nil;
 
+static void collectLabelTexts(UIView *v, NSMutableArray *out) {
+    if (!v) return;
+    @try {
+        if ([v isKindOfClass:[UILabel class]]) {
+            NSString *t = [(UILabel *)v text];
+            if (t && t.length) [out addObject:t];
+        }
+        for (UIView *s in v.subviews) collectLabelTexts(s, out);
+    } @catch (NSException *e) {}
+}
+
+static NSString *readTableCellsDump(id rankView) {
+    NSMutableString *out = [NSMutableString string];
+    @try {
+        id mtv = [rankView valueForKey:@"multipleTableView"];
+        if (!mtv) return out;
+        const char *keys[] = {"mFixedTableView", "mMoveTableView"};
+        for (int i = 0; i < 2; i++) {
+            @try {
+                id tv = [mtv valueForKey:@(keys[i])];
+                if (!tv) continue;
+                [out appendFormat:@"\n=== %s ===\n", keys[i]];
+                NSArray *cells = [tv visibleCells];
+                // 按行号排序
+                NSMutableArray *sorted = [NSMutableArray array];
+                for (id c in cells) {
+                    NSIndexPath *ip = nil;
+                    @try { ip = [tv indexPathForCell:c]; } @catch (NSException *e) {}
+                    [sorted addObject:@{@"row": @(ip ? ip.row : 999999), @"cell": c}];
+                }
+                [sorted sortUsingComparator:^NSComparisonResult(id a, id b) {
+                    return [a[@"row"] compare:b[@"row"]];
+                }];
+                for (NSDictionary *d in sorted) {
+                    NSMutableArray *texts = [NSMutableArray array];
+                    collectLabelTexts(d[@"cell"], texts);
+                    [out appendFormat:@"[%@] %@\n", d[@"row"],
+                        [texts componentsJoinedByString:@" | "]];
+                }
+            } @catch (NSException *e) {}
+        }
+    } @catch (NSException *e) {}
+    return out;
+}
+
 static void scanViewTreeAuto(UIView *v, int depth) {
     if (!v || depth > 14) return;
     @try {
@@ -458,6 +503,23 @@ static void scanViewTreeAuto(UIView *v, int depth) {
                         @try {
                             [vd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"list_vc.txt"]
                                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        } @catch (NSException *e) {}
+                    }
+                }
+            } @catch (NSException *e) {}
+
+            // v29：controller 模型层是空的，数据只在 UI 层 —— 直接读 cell 文本
+            @try {
+                static time_t lastCell = 0;
+                time_t now3 = time(NULL);
+                if (now3 - lastCell > 3) {
+                    lastCell = now3;
+                    NSString *dump = readTableCellsDump((id)v);
+                    if (dump.length > 10) {
+                        wlog(LOG_CURVE, @"\n[CELLS]\n%@", dump);
+                        @try {
+                            [dump writeToFile:[OUT_DIR stringByAppendingPathComponent:@"list_cells.txt"]
+                                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
                         } @catch (NSException *e) {}
                     }
                 }
