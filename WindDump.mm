@@ -658,8 +658,7 @@ static NSArray *collectIndustryFromModel(id ds) {
                         if ([ks isEqualToString:@"131"] && val.length) name = val;
                     }
                 }
-                ensureProbeIds();
-                for (id ind in gProbeIds) {
+                for (id ind in indicators) {
                     NSString *ks = [ind isKindOfClass:[NSNumber class]] ? [(NSNumber *)ind stringValue]
                                                                        : stringOfAny(ind);
                     [vals addObject:byInd[ks] ?: @""];
@@ -828,7 +827,7 @@ static int gSubAllTries = 0;
 
 static id   gPeriodSeg  = nil;    // 周期分段控件
 static int  gPeriodStep = 0;      // 扫描步数，0..10
-static BOOL gPeriodDone = YES;   // v61：先关掉轮扫，改成按 ID 全集订阅
+static BOOL gPeriodDone = NO;    // v62：重开轮扫，每周期停 30 秒
 
 static NSString *segText(id sg) {
     if (!sg) return @"?";
@@ -917,7 +916,7 @@ static void dumpIvarNames(const char *clsName) {
 static void drivePeriodSweep(void) {
     @try {
         if (!gPeriodSeg || gPeriodDone) return;
-        if (gPeriodStep >= 10) {
+        if (gPeriodStep >= 15) {
             gPeriodDone = YES;
             // 扫描结束，切回「当日实时」，别把用户界面留在别的周期上
             @try {
@@ -929,7 +928,7 @@ static void drivePeriodSweep(void) {
             writeIndustryMulti();
             return;
         }
-        int target = gPeriodStep % 5;
+        int target = gPeriodStep / 3;
         int cur = 0;
         @try { cur = [[gPeriodSeg valueForKey:@"selectedSegmentIndex"] intValue]; } @catch (NSException *e) { return; }
         if (cur != target) {
@@ -960,8 +959,7 @@ static void subscribeAllIndustry(id ds) {
         id args = [[subCls alloc] init];
         @try { [args setValue:codeList forKey:@"WindCodes"]; }
         @catch (NSException *e) { wlog(LOG_REQ, @"[SUBALL] 设 WindCodes 失败: %@", e.reason); return; }
-        ensureProbeIds();
-        @try { [args setValue:gProbeIds forKey:@"SubArray"]; } @catch (NSException *e) {}
+        @try { [args setValue:indList forKey:@"SubArray"]; } @catch (NSException *e) {}
         @try { [args setValue:@(7) forKey:@"requestType"]; } @catch (NSException *e) {}
         @try {
             id vc = [gRankView valueForKey:@"viewController"];
@@ -1968,7 +1966,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v61 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v62 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2298,9 +2296,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v61 全 ID 订阅（385..405）+ 固定列输出");
+    wlog(LOG_MET, @"v62 周期轮扫（每周期停 30 秒）+ 按周期 indicatorList 输出");
 
-    wlog(LOG_MET, @"v61 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v62 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
