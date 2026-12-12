@@ -408,6 +408,49 @@ static id h25(id s, SEL c, long long idx) {
     return r;
 }
 
+/* ---------------- v20：MoneyFlowMoneyFlowView 曲线数据 ---------------- */
+
+static IMP o40=NULL,o41=NULL,o42=NULL,o43=NULL,o44=NULL,o45=NULL,o46=NULL,o47=NULL;
+
+static void saveCurve(NSString *tag, NSString *dump) {
+    @try {
+        wlog(LOG_CURVE, @"\n########## %@ ##########\n%@", tag, dump);
+        [dump writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.txt"]
+               atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } @catch (NSException *e) {}
+}
+
+static void h40(id s, SEL c, id d) {
+    @try { saveCurve(@"MFMFV handleSpeedReceiveData", dumpObjectFull(d)); } @catch (NSException *e) {}
+    if (o40) ((void (*)(id, SEL, id))o40)(s, c, d);
+}
+static void h41(id s, SEL c, id d, long long rt) {
+    @try {
+        saveCurve([NSString stringWithFormat:@"MFMFV onSpeedUpReceive rt=%lld", rt], dumpObjectFull(d));
+        // 顺手把四个 money 值打出来
+        @try {
+            NSMutableString *m = [NSMutableString string];
+            const char *keys[] = {"money1Netins","money2Netins","money3Netins","money4Netins"};
+            for (int i = 0; i < 4; i++)
+                [m appendFormat:@"%@ = %@\n", @(keys[i]), [s valueForKey:@(keys[i])]];
+            wlog(LOG_CURVE, @"\n--- 四条线当前值 ---\n%@", m);
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o41) ((void (*)(id, SEL, id, long long))o41)(s, c, d, rt);
+}
+static void h42(id s, SEL c, id chart) {
+    @try { saveCurve(@"MFMFV setLineChart", dumpObjectFull(chart)); } @catch (NSException *e) {}
+    if (o42) ((void (*)(id, SEL, id))o42)(s, c, chart);
+}
+static void h43(id s, SEL c, id v) { @try{wlog(LOG_CURVE,@"money1Netins = %@",v);}@catch(NSException*e){} if(o43)((void(*)(id,SEL,id))o43)(s,c,v); }
+static void h44(id s, SEL c, id v) { @try{wlog(LOG_CURVE,@"money2Netins = %@",v);}@catch(NSException*e){} if(o44)((void(*)(id,SEL,id))o44)(s,c,v); }
+static void h45(id s, SEL c, id v) { @try{wlog(LOG_CURVE,@"money3Netins = %@",v);}@catch(NSException*e){} if(o45)((void(*)(id,SEL,id))o45)(s,c,v); }
+static void h46(id s, SEL c, id v) { @try{wlog(LOG_CURVE,@"money4Netins = %@",v);}@catch(NSException*e){} if(o46)((void(*)(id,SEL,id))o46)(s,c,v); }
+static void h47(id s, SEL c) {
+    @try { wlog(LOG_CURVE, @"\n[MFMFV] watchIndicatorFirstAndSecond"); } @catch (NSException *e) {}
+    if (o47) ((void (*)(id, SEL))o47)(s, c);
+}
+
 /* ---------------- v18：IndustryAndConceptCapsuleView 曲线数据 ---------------- */
 
 static IMP o36=NULL,o37=NULL,o38=NULL,o39=NULL;
@@ -986,6 +1029,22 @@ static void installHooks(void) {
         o39 = swz(capv, "creatLineViewWithTitle:andMoney:andOriginY:andCapsuleWidth:isUp:andIndex:", (IMP)h39);
         wlog(LOG_MET, @"v18 CAPSULE: recv=%d watch=%d req=%d line=%d",
              o36!=NULL, o37!=NULL, o38!=NULL, o39!=NULL);
+    }
+
+    // v20：MoneyFlowMoneyFlowView 曲线数据
+    Class mfmv = objc_getClass("MoneyFlowMoneyFlowView");
+    if (mfmv) {
+        o40 = swz(mfmv, "handleSpeedReceiveData:", (IMP)h40);
+        o41 = swz(mfmv, "onSpeedUpReceive:responseType:", (IMP)h41);
+        o42 = swz(mfmv, "setLineChart:", (IMP)h42);
+        o43 = swz(mfmv, "setMoney1Netins:", (IMP)h43);
+        o44 = swz(mfmv, "setMoney2Netins:", (IMP)h44);
+        o45 = swz(mfmv, "setMoney3Netins:", (IMP)h45);
+        o46 = swz(mfmv, "setMoney4Netins:", (IMP)h46);
+        o47 = swz(mfmv, "watchIndicatorFirstAndSecondWindcode", (IMP)h47);
+        wlog(LOG_MET, @"v20 MFMFV: recv=%d rcv2=%d chart=%d m1-4=%d%d%d%d watch=%d",
+             o40!=NULL, o41!=NULL, o42!=NULL,
+             o43!=NULL, o44!=NULL, o45!=NULL, o46!=NULL, o47!=NULL);
     }
 
     // 起 HTTP 线程
