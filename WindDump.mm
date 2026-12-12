@@ -1,22 +1,16 @@
-// WindDump.mm v4 —— 万得 App 进程内接口探针
+// WindDump.mm v7 —— 万得进程内探针 + 本地 HTTP 数据接口
 // 目标：com.wind.info.iphone (IPhoneWindInfo)
 //
-// v4 关键修正：全部改为「按真实类型编码精确 hook」，彻底删掉盲 hook。
-//   v3 崩溃根因：-[CapitalFlowWidgetView onSpeedUpReceive:responseType:] 的
-//   第二参数是 long long(q)，被当成 id 解引用 → 主线程 SIGSEGV。
-//   同类坑：-[SpeedRequestManage doSpeedUpRequest::] 第二参数是 BOOL(B)。
+// v7 新增：进程内 HTTP 服务器，电脑可直接拉数据
+//   GET http://<手机IP>:18080/            帮助页
+//   GET http://<手机IP>:18080/status      状态
+//   GET http://<手机IP>:18080/fundflow    最新资金流全量 JSON
+//   GET http://<手机IP>:18080/fundflow?code=884028   单条
+//   GET http://<手机IP>:18080/fundflow?limit=20      限制条数
 //
-// 所有方法签名均来自 methods.log 里的实测 type encoding：
-//   doSpeedUpRequest:                     [v24@0:8@16]
-//   doSpeedUpRequest::                    [v28@0:8@16B24]
-//   doneCloudIndicator:windcodes:obs:     [v40@0:8@16@24@32]
-//   doneCloudPlateRankListIndicator:obs:  [v32@0:8@16@24]
-//   sendRequest:                          [I24@0:8@16]
-//   onSeclectTabItem:                     [v24@0:8@16]
-//   onSpeedUpReceive:responseType:        [v32@0:8@16q24]
-//   onSpeedUpConnectReceive:responseType: [v32@0:8@16q24]
+// 同时把 JSON 落到 /var/mobile/Documents/WindDump/data.json
 //
-// 输出：/var/mobile/Documents/WindDump/
+// 全部 hook 按实测 type encoding 精确挂载，无盲 hook。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -24,16 +18,31 @@
 #import <objc/message.h>
 #import <unistd.h>
 #import <string.h>
+#import <signal.h>
+#import <pthread.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 
 #define OUT_DIR   @"/var/mobile/Documents/WindDump"
 #define LOG_REQ   @"req.log"
 #define LOG_RSP   @"rsp.log"
 #define LOG_MET   @"methods.log"
-#define LOG_CMD   @"cmd.log"
+#define HTTP_PORT 18080
 
 static NSMutableArray *gCaptured = nil;
 static id gSkyClient = nil;
 static BOOL gInstalled = NO;
+
+/* ---------------- 数据缓存（HTTP 用） ---------------- */
+
+static NSArray      *gLatestItems = nil;     // [{code, i3, i81, i130, i131, i136, i390, ...}]
+static NSString     *gLatestTime  = nil;
+static long long     gLatestRsp   = -1;
+static NSLock       *gLock        = nil;
+static int           gHitCount    = 0;
 
 /* ---------------- 输出 ---------------- */
 
@@ -62,11 +71,11 @@ static void wlog(NSString *file, NSString *fmt, ...) {
     } @catch (NSException *e) {}
 }
 
-/* ---------------- ivar 读取（严格按类型，绝不解引用非对象） ---------------- */
+/* ---------------- ivar / 对象展开（日志用） ---------------- */
 
 static NSString *dumpObjectFullD(id obj, int depth);
 
-#define MAX_DEPTH 4
+#define MAX_DEPTH 3
 
 static NSString *ivarValue(id obj, Ivar iv, int depth) {
     const char *t = ivar_getTypeEncoding(iv);
@@ -79,7 +88,6 @@ static NSString *ivarValue(id obj, Ivar iv, int depth) {
                 void *raw = *(void **)(base + off);
                 if (!raw) return @"nil";
                 id v = (__bridge id)raw;
-                // 数组/字典：递归展开前几项，这是拿数值的关键
                 if (depth < MAX_DEPTH && [v isKindOfClass:[NSArray class]]) {
                     NSArray *a = (NSArray *)v;
                     NSMutableString *s = [NSMutableString stringWithFormat:@"Array(%lu)", (unsigned long)a.count];
@@ -90,9 +98,6 @@ static NSString *ivarValue(id obj, Ivar iv, int depth) {
                     }
                     if (a.count > n) [s appendFormat:@"\n    …(共 %lu 项)", (unsigned long)a.count];
                     return s;
-                }
-                if (depth < MAX_DEPTH && [v isKindOfClass:[NSDictionary class]]) {
-                    return [NSString stringWithFormat:@"Dict(%lu) %@", (unsigned long)[(NSDictionary *)v count], [v description]];
                 }
                 NSString *d = [v description];
                 if (d.length > 2000) d = [[d substringToIndex:2000] stringByAppendingString:@"…"];
@@ -108,10 +113,7 @@ static NSString *ivarValue(id obj, Ivar iv, int depth) {
             case 'C': return [NSString stringWithFormat:@"%u", *(unsigned char *)(base + off)];
             case 'd': return [NSString stringWithFormat:@"%f", *(double *)(base + off)];
             case 'f': return [NSString stringWithFormat:@"%f", *(float *)(base + off)];
-            case '*': {
-                char *s = *(char **)(base + off);
-                return s ? [NSString stringWithUTF8String:s] : @"nil";
-            }
+            case '*': { char *s = *(char **)(base + off); return s ? [NSString stringWithUTF8String:s] : @"nil"; }
             case '{': case '[': return @"(聚合)";
             default: return [NSString stringWithFormat:@"(类型%c)", t[0]];
         }
@@ -125,14 +127,12 @@ static NSString *dumpObjectFullD(id obj, int depth) {
                               object_getClassName(obj), (__bridge void *)obj];
         Class c = object_getClass(obj);
         int lvl = 0;
-        while (c && c != [NSObject class] && lvl++ < 5) {
+        while (c && c != [NSObject class] && lvl++ < 4) {
             unsigned int n = 0;
             Ivar *ivs = class_copyIvarList(c, &n);
             for (unsigned int i = 0; i < n; i++) {
                 @try {
-                    [s appendFormat:@"  %-22s %-14s = %@\n",
-                     ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]),
-                     ivarValue(obj, ivs[i], depth)];
+                    [s appendFormat:@"  %-20s = %@\n", ivar_getName(ivs[i]), ivarValue(obj, ivs[i], depth)];
                 } @catch (NSException *e) {}
             }
             if (ivs) free(ivs);
@@ -141,56 +141,113 @@ static NSString *dumpObjectFullD(id obj, int depth) {
         return s;
     } @catch (NSException *e) { return @"(dump异常)"; }
 }
-
 static NSString *dumpObjectFull(id obj) { return dumpObjectFullD(obj, 0); }
 
-/* ---------------- hook 实现：全部按实测签名 ---------------- */
+/* ---------------- 数据解析（HTTP 用） ---------------- */
 
-// -[SpeedRequestManage doSpeedUpRequest:]   [v24@0:8@16]
+// 把 OC_SubData 转成 [{code, i3, i81, i130, i131, i136, i390, _name}]
+static NSArray *parseSubData(id subData) {
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        NSArray *items = nil;
+        @try { items = [subData valueForKey:@"SubItems"]; } @catch (NSException *e) {}
+        if (![items isKindOfClass:[NSArray class]]) return out;
+
+        for (id item in items) {
+            @autoreleasepool {
+                NSMutableDictionary *d = [NSMutableDictionary dictionary];
+                @try {
+                    id code = [item valueForKey:@"WindCode"];
+                    if (code) d[@"code"] = code;
+                } @catch (NSException *e) {}
+
+                NSArray *inds = nil;
+                @try { inds = [item valueForKey:@"IndicatorsData"]; } @catch (NSException *e) {}
+                if ([inds isKindOfClass:[NSArray class]]) {
+                    for (id ind in inds) {
+                        @try {
+                            int iid = [[ind valueForKey:@"Indicator"] intValue];
+                            id sv = [ind valueForKey:@"StringValue"];
+                            id dv = [ind valueForKey:@"DoubleValue"];
+                            id tc = [ind valueForKey:@"TxtColor"];
+                            if (sv && sv != [NSNull null]) {
+                                d[[NSString stringWithFormat:@"i%d", iid]] = [sv description];
+                            }
+                            if (dv) {
+                                double val = [dv doubleValue];
+                                d[[NSString stringWithFormat:@"n%d", iid]] = @(val);
+                            }
+                            if (tc) d[[NSString stringWithFormat:@"c%d", iid]] = tc;
+                        } @catch (NSException *e) {}
+                    }
+                }
+                if (d.count) [out addObject:d];
+            }
+        }
+    } @catch (NSException *e) {}
+    return out;
+}
+
+static void cacheSubData(id subData, long long rspType) {
+    @try {
+        NSArray *items = parseSubData(subData);
+        if (items.count == 0) return;
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        NSString *now = [df stringFromDate:[NSDate date]];
+
+        [gLock lock];
+        gLatestItems = items;
+        gLatestTime = now;
+        gLatestRsp = rspType;
+        gHitCount++;
+        [gLock unlock];
+
+        // 落盘一份 JSON
+        @try {
+            NSDictionary *root = @{ @"time": now,
+                                    @"responseType": @(rspType),
+                                    @"count": @(items.count),
+                                    @"items": items };
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:root
+                                                         options:NSJSONWritingPrettyPrinted
+                                                           error:nil];
+            if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"data.json"] atomically:YES];
+        } @catch (NSException *e) {}
+
+        wlog(LOG_RSP, @"缓存更新: %lu 条, responseType=%lld", (unsigned long)items.count, rspType);
+    } @catch (NSException *e) {}
+}
+
+/* ---------------- hook ---------------- */
+
 static IMP o1 = NULL; static void h1(id s, SEL c, id a1) {
     @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest: #####\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o1) ((void (*)(id, SEL, id))o1)(s, c, a1);
 }
-
-// -[SpeedRequestManage doSpeedUpRequest::]  [v28@0:8@16B24]   第二参数 BOOL
 static IMP o2 = NULL; static void h2(id s, SEL c, id a1, BOOL a2) {
     @try { wlog(LOG_REQ, @"\n##### doSpeedUpRequest:: (flag=%d) #####\n%@", (int)a2, dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o2) ((void (*)(id, SEL, id, BOOL))o2)(s, c, a1, a2);
 }
-
-// -[SpeedRequestManage resetSpeedParamForInt:]  int
 static IMP o3 = NULL; static void h3(id s, SEL c, int a1) {
-    @try { wlog(LOG_REQ, @"resetSpeedParamForInt: %d", a1); } @catch (NSException *e) {}
     if (o3) ((void (*)(id, SEL, int))o3)(s, c, a1);
 }
-
-// -[SpeedRequestManage doneCloudIndicator:windcodes:obs:]  [v40@0:8@16@24@32]
 static IMP o4 = NULL; static void h4(id s, SEL c, id a1, id a2, id a3) {
-    @try { wlog(LOG_RSP, @"\n##### doneCloudIndicator #####\nA1=%@\nA2=%@\nA3=%@",
-                dumpObjectFull(a1), dumpObjectFull(a2), dumpObjectFull(a3)); } @catch (NSException *e) {}
+    @try { wlog(LOG_RSP, @"\n##### doneCloudIndicator #####\nA1=%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o4) ((void (*)(id, SEL, id, id, id))o4)(s, c, a1, a2, a3);
 }
-
-// -[SpeedRequestManage doneCloudPlateRankListIndicator:obs:] [v32@0:8@16@24]
 static IMP o5 = NULL; static void h5(id s, SEL c, id a1, id a2) {
-    @try { wlog(LOG_RSP, @"\n##### doneCloudPlateRankListIndicator #####\nA1=%@\nA2=%@",
-                dumpObjectFull(a1), dumpObjectFull(a2)); } @catch (NSException *e) {}
+    @try { wlog(LOG_RSP, @"\n##### doneCloudPlateRankList #####\nA1=%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o5) ((void (*)(id, SEL, id, id))o5)(s, c, a1, a2);
 }
-
-// -[SQSkyClient SendSkyThroughRequest:]
 static IMP o6 = NULL; static void h6(id s, SEL c, id a1) {
-    @try { gSkyClient = s; wlog(LOG_REQ, @"\n===== SendSkyThroughRequest =====\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
+    @try { gSkyClient = s; } @catch (NSException *e) {}
     if (o6) ((void (*)(id, SEL, id))o6)(s, c, a1);
 }
-
-// -[SQSkyClient postSkyThroughMsg_:]
 static IMP o7 = NULL; static void h7(id s, SEL c, id a1) {
-    @try { gSkyClient = s; wlog(LOG_REQ, @"\n===== postSkyThroughMsg =====\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
+    @try { gSkyClient = s; } @catch (NSException *e) {}
     if (o7) ((void (*)(id, SEL, id))o7)(s, c, a1);
 }
-
-// -[MarketSubArgs sendRequest:]           [I24@0:8@16]
 static IMP o8 = NULL; static unsigned int h8(id s, SEL c, id a1) {
     @try {
         if (!gCaptured) gCaptured = [NSMutableArray array];
@@ -200,42 +257,205 @@ static IMP o8 = NULL; static unsigned int h8(id s, SEL c, id a1) {
     } @catch (NSException *e) {}
     return o8 ? ((unsigned int (*)(id, SEL, id))o8)(s, c, a1) : 0;
 }
-
-// -[OC_SPD_PagedRankingListReq sendRequest:]  [I24@0:8@16]
 static IMP o9 = NULL; static unsigned int h9(id s, SEL c, id a1) {
-    @try {
-        if (!gCaptured) gCaptured = [NSMutableArray array];
-        [gCaptured addObject:s];
-        wlog(LOG_REQ, @"\n########## PagedRankingListReq sendRequest: #%lu ##########\n%@",
-             (unsigned long)(gCaptured.count - 1), dumpObjectFull(s));
-    } @catch (NSException *e) {}
+    @try { wlog(LOG_REQ, @"\n########## PagedRankingListReq sendRequest ##########\n%@", dumpObjectFull(s)); } @catch (NSException *e) {}
     return o9 ? ((unsigned int (*)(id, SEL, id))o9)(s, c, a1) : 0;
 }
-
-// -[CapitalFlowWidgetView onSpeedUpReceive:responseType:]  [v32@0:8@16q24]
+// 核心：数据到达
 static IMP o10 = NULL; static void h10(id s, SEL c, id a1, long long a2) {
     @try {
-        wlog(LOG_RSP, @"\n########## onSpeedUpReceive  (responseType=%lld) ##########\n%@",
+        wlog(LOG_RSP, @"\n########## onSpeedUpReceive responseType=%lld ##########\n%@",
              a2, dumpObjectFull(a1));
-        if ([a1 isKindOfClass:[NSData class]]) {
-            [(NSData *)a1 writeToFile:[OUT_DIR stringByAppendingPathComponent:
-                [NSString stringWithFormat:@"rsp_%lld_%d.bin", a2, (int)time(NULL)]] atomically:YES];
-        }
+        @try { cacheSubData(a1, a2); } @catch (NSException *e) {}
     } @catch (NSException *e) {}
     if (o10) ((void (*)(id, SEL, id, long long))o10)(s, c, a1, a2);
 }
-
-// -[CapitalFlowWidgetView onSpeedUpConnectReceive:responseType:] [v32@0:8@16q24]
 static IMP o11 = NULL; static void h11(id s, SEL c, id a1, long long a2) {
-    @try { wlog(LOG_RSP, @"\n########## onSpeedUpConnectReceive (responseType=%lld) ##########\n%@",
-                a2, dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o11) ((void (*)(id, SEL, id, long long))o11)(s, c, a1, a2);
 }
-
-// -[CapitalFlowWidgetView onSeclectTabItem:]  [v24@0:8@16]
 static IMP o12 = NULL; static void h12(id s, SEL c, id a1) {
     @try { wlog(LOG_REQ, @"\n##### onSeclectTabItem #####\n%@", dumpObjectFull(a1)); } @catch (NSException *e) {}
     if (o12) ((void (*)(id, SEL, id))o12)(s, c, a1);
+}
+
+/* ---------------- 本机 IP ---------------- */
+
+static NSString *localIP(void) {
+    NSString *res = @"127.0.0.1";
+    struct ifaddrs *ifa = NULL;
+    if (getifaddrs(&ifa) == 0) {
+        for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+            if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+            if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+            char buf[INET_ADDRSTRLEN] = {0};
+            struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
+            if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+                NSString *name = [NSString stringWithUTF8String:p->ifa_name];
+                if ([name isEqualToString:@"en0"] || [name hasPrefix:@"en"]) {
+                    res = [NSString stringWithUTF8String:buf];
+                    break;
+                }
+                res = [NSString stringWithUTF8String:buf];
+            }
+        }
+        freeifaddrs(ifa);
+    }
+    return res;
+}
+
+/* ---------------- HTTP 响应 ---------------- */
+
+static NSData *jsonResponse(id obj) {
+    NSError *err = nil;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:obj
+                                                options:NSJSONWritingPrettyPrinted
+                                                  error:&err];
+    if (!d) return [@"{\"code\":-1,\"msg\":\"json error\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    return d;
+}
+
+static NSData *handlePath(NSString *path) {
+    NSString *p = path;
+    NSRange qr = [path rangeOfString:@"?"];
+    NSString *query = @"";
+    if (qr.location != NSNotFound) {
+        p = [path substringToIndex:qr.location];
+        query = [path substringFromIndex:qr.location + 1];
+    }
+
+    if ([p isEqualToString:@"/"] || [p isEqualToString:@"/help"]) {
+        NSString *ip = localIP();
+        NSString *help = [NSString stringWithFormat:
+            @"WindDump HTTP 接口已就绪\n\n"
+             "本机地址: http://%@:%d\n\n"
+             "GET /fundflow                  全部最新数据\n"
+             "GET /fundflow?limit=20         限制条数\n"
+             "GET /fundflow?code=884028      按代码查\n"
+             "GET /status                    运行状态\n",
+            ip, HTTP_PORT];
+        return [help dataUsingEncoding:NSUTF8StringEncoding];
+    }
+
+    if ([p isEqualToString:@"/status"]) {
+        [gLock lock];
+        NSDictionary *d = @{
+            @"ok": @(YES),
+            @"ip": localIP(),
+            @"port": @(HTTP_PORT),
+            @"pid": @(getpid()),
+            @"hits": @(gHitCount),
+            @"cachedCount": @(gLatestItems.count),
+            @"cachedTime": gLatestTime ?: @"",
+            @"responseType": @(gLatestRsp),
+            @"pidFile": [OUT_DIR stringByAppendingPathComponent:@"data.json"]
+        };
+        [gLock unlock];
+        return jsonResponse(d);
+    }
+
+    if ([p isEqualToString:@"/fundflow"]) {
+        NSInteger limit = 0;
+        NSString *codeFilter = nil;
+        for (NSString *kv in [query componentsSeparatedByString:@"&"]) {
+            NSArray *parts = [kv componentsSeparatedByString:@"="];
+            if (parts.count != 2) continue;
+            if ([parts[0] isEqualToString:@"limit"]) limit = [parts[1] integerValue];
+            if ([parts[0] isEqualToString:@"code"]) codeFilter = parts[1];
+        }
+
+        [gLock lock];
+        NSArray *all = gLatestItems;
+        NSString *t = gLatestTime;
+        long long rt = gLatestRsp;
+        [gLock unlock];
+
+        if (!all) {
+            return jsonResponse(@{ @"code": -2,
+                                   @"msg": @"还没有数据。请先进入 App 的资金流向页面，等榜单加载出来。" });
+        }
+
+        NSMutableArray *filtered = [NSMutableArray array];
+        if (codeFilter) {
+            for (NSDictionary *d in all) {
+                NSString *c = d[@"code"];
+                if (c && [[c uppercaseString] hasPrefix:[codeFilter uppercaseString]]) {
+                    [filtered addObject:d];
+                }
+            }
+        } else {
+            [filtered addObjectsFromArray:all];
+        }
+        if (limit > 0 && filtered.count > (NSUInteger)limit) {
+            filtered = [[filtered subarrayWithRange:NSMakeRange(0, (NSUInteger)limit)] mutableCopy];
+        }
+
+        NSDictionary *out = @{ @"code": 0,
+                               @"time": t ?: @"",
+                               @"responseType": @(rt),
+                               @"total": @(all.count),
+                               @"count": @(filtered.count),
+                               @"items": filtered };
+        return jsonResponse(out);
+    }
+
+    return jsonResponse(@{ @"code": -404, @"msg": @"未知路径，访问 / 看帮助" });
+}
+
+static void *httpThread(void *arg) {
+    signal(SIGPIPE, SIG_IGN);
+    @autoreleasepool {
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (sfd < 0) { wlog(LOG_MET, @"HTTP socket 创建失败"); return NULL; }
+        int opt = 1;
+        setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons(HTTP_PORT);
+
+        if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            wlog(LOG_MET, @"HTTP bind %d 失败", HTTP_PORT);
+            close(sfd);
+            return NULL;
+        }
+        listen(sfd, 16);
+        wlog(LOG_MET, @"HTTP 服务已启动: http://%@:%d", localIP(), HTTP_PORT);
+
+        while (1) {
+            @autoreleasepool {
+                struct sockaddr_in cli;
+                socklen_t cl = sizeof(cli);
+                int cfd = accept(sfd, (struct sockaddr *)&cli, &cl);
+                if (cfd < 0) { usleep(100000); continue; }
+
+                char buf[2048];
+                memset(buf, 0, sizeof(buf));
+                ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
+                if (n <= 0) { close(cfd); continue; }
+
+                NSString *reqLine = [[NSString stringWithUTF8String:buf] componentsSeparatedByString:@"\r\n"].firstObject;
+                NSArray *tokens = [reqLine componentsSeparatedByString:@" "];
+                NSString *path = (tokens.count >= 2) ? tokens[1] : @"/";
+
+                NSData *body = handlePath(path);
+                NSString *hdr = [NSString stringWithFormat:
+                    @"HTTP/1.1 200 OK\r\n"
+                     "Content-Type: application/json; charset=utf-8\r\n"
+                     "Content-Length: %lu\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "Connection: close\r\n\r\n",
+                    (unsigned long)body.length];
+
+                NSData *hd = [hdr dataUsingEncoding:NSUTF8StringEncoding];
+                send(cfd, hd.bytes, hd.length, 0);
+                send(cfd, body.bytes, body.length, 0);
+                close(cfd);
+            }
+        }
+    }
+    return NULL;
 }
 
 /* ---------------- 安装 ---------------- */
@@ -251,7 +471,8 @@ static void installHooks(void) {
     if (gInstalled) return;
     gInstalled = YES;
     ensureDir();
-    wlog(LOG_MET, @"\n\n=========== WindDump v4 启动 pid=%d ===========", getpid());
+    gLock = [[NSLock alloc] init];
+    wlog(LOG_MET, @"\n=========== WindDump v7 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -278,13 +499,17 @@ static void installHooks(void) {
         o12 = swz(cf, "onSeclectTabItem:", (IMP)h12);
     }
 
-    wlog(LOG_MET, @"v4 装配完成：12 个精确 hook（无盲 hook）");
+    // 起 HTTP 线程
+    pthread_t th;
+    pthread_create(&th, NULL, httpThread, NULL);
+    pthread_detach(th);
+
+    wlog(LOG_MET, @"v7 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
 static void WindDumpInit(void) {
     @autoreleasepool {
-        // 心跳：证明 dylib 确实被加载
         @try {
             ensureDir();
             wlog(LOG_MET, @"[heartbeat] dylib 已加载 pid=%d", getpid());
