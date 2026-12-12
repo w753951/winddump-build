@@ -598,11 +598,17 @@ static void dumpViewTree(UIView *v, int depth, NSMutableString *out) {
             object_getClassName(v),
             NSStringFromCGRect(v.frame).UTF8String];
         // v17：曲线候选视图 —— 直接把它的数据掏出来
-        if (strcmp(object_getClassName(v), "IndustryAndConceptCapsuleView") == 0) {
-            NSString *d = dumpObjectFull(v);
+        if (strcmp(object_getClassName(v), "IndustryAndConceptCapsuleView") == 0) {            NSString *d = dumpObjectFull(v);
             wlog(LOG_CURVE, @"\n========== CAPSULE 实例数据 ==========\n%@", d);
             [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"capsule.txt"]
                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+        // v23：曲线视图 —— 直接从实例读 money1~4，不等推送
+        if (strcmp(object_getClassName(v), "MoneyFlowMoneyFlowView") == 0) {
+            @try {
+                cacheCurve((id)v);
+                wlog(LOG_CURVE, @"[CURVE] 从视图树抓取 MoneyFlowMoneyFlowView 成功");
+            } @catch (NSException *e) {}
         }
         for (UIView *sub in v.subviews) dumpViewTree(sub, depth + 1, out);
     } @catch (NSException *e) {}
