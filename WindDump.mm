@@ -633,13 +633,19 @@ static NSArray *collectIndustryFromModel(id ds) {
                 NSString *name = @"";
                 NSMutableDictionary *byInd = [NSMutableDictionary dictionary];
                 if ([cd isKindOfClass:[NSDictionary class]]) {
-                    // v58：首次把第一个非空 cellDict 的 key 集合打出来，看订阅到底回了哪些指标 ID
-                    static BOOL loggedKeys = NO;
-                    if (!loggedKeys && [(NSDictionary *)cd count]) {
+                    // v60：key 集合一变就打一次，用来发现新回来的指标 ID
+                    if ([(NSDictionary *)cd count]) {
+                        static NSString *lastKs = nil;
+                        NSArray *sorted = [[(NSDictionary *)cd allKeys] sortedArrayUsingComparator:
+                            ^NSComparisonResult(id a, id b) {
+                                return [stringOfAny(a) compare:stringOfAny(b) options:NSNumericSearch];
+                            }];
                         NSMutableString *ks = [NSMutableString string];
-                        for (id k in (NSDictionary *)cd) [ks appendFormat:@"%@,", stringOfAny(k)];
-                        wlog(LOG_CURVE, @"[CELLKEYS] %@ : %@", stringOfAny(code), ks);
-                        loggedKeys = YES;
+                        for (id k in sorted) [ks appendFormat:@"%@,", stringOfAny(k)];
+                        if (!lastKs || ![lastKs isEqualToString:ks]) {
+                            wlog(LOG_CURVE, @"[CELLKEYS] %@ : %@", stringOfAny(code), ks);
+                            lastKs = [ks copy];
+                        }
                     }
                     for (id k in (NSDictionary *)cd) {
                         id cell = [(NSDictionary *)cd objectForKey:k];
@@ -943,7 +949,10 @@ static void subscribeAllIndustry(id ds) {
         id args = [[subCls alloc] init];
         @try { [args setValue:codeList forKey:@"WindCodes"]; }
         @catch (NSException *e) { wlog(LOG_REQ, @"[SUBALL] 设 WindCodes 失败: %@", e.reason); return; }
-        @try { [args setValue:indList forKey:@"SubArray"]; } @catch (NSException *e) {}
+        NSMutableArray *inds = [NSMutableArray arrayWithObjects:
+                                @131, @390, @391, @389, @81, @59, @75, @4, nil];
+        for (int probe = 463; probe <= 470; probe++) [inds addObject:@(probe)];
+        @try { [args setValue:inds forKey:@"SubArray"]; } @catch (NSException *e) {}
         @try { [args setValue:@(7) forKey:@"requestType"]; } @catch (NSException *e) {}
         @try {
             id vc = [gRankView valueForKey:@"viewController"];
@@ -1950,7 +1959,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v59 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v60 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2251,6 +2260,15 @@ static void installHooks(void) {
                                     @try { curP = [[gPeriodSeg valueForKey:@"selectedSegmentIndex"] intValue]; }
                                     @catch (NSException *e) {}
                                 }
+                                static NSString *lastDesc = nil;
+                                NSString *desc = [NSString stringWithFormat:@"p=%d ind=%@ hdr=%@",
+                                    curP,
+                                    stringOfAny(ivarObjectNamed(ds, "indicatorList")),
+                                    stringOfAny(ivarObjectNamed(ds, "headerTitleList"))];
+                                if (!lastDesc || ![lastDesc isEqualToString:desc]) {
+                                    wlog(LOG_CURVE, @"[DSINFO] %@", desc);
+                                    lastDesc = [desc copy];
+                                }
                                 publishIndustryModel(mrows, curP);
                             } else if (gModelRowCount == 0) {
                                 wlog(LOG_CURVE, @"[MODEL] collectIndustryFromModel 返回 0 行（cellDict 仍为空）");
@@ -2269,9 +2287,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v59 多周期采集（当日/5日/10日/20日/60日，自动轮扫 100 秒）");
+    wlog(LOG_MET, @"v60 周期切换诊断 + 463..470 指标探测");
 
-    wlog(LOG_MET, @"v59 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v60 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
