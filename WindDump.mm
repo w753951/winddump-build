@@ -1645,11 +1645,33 @@ static void installHooks(void) {
             tick++;
             if (!gRankView) return;
             collectCurrentScreen((id)gRankView);
-            if (tick % 5 == 0) {          // 2.5s 滚一次
+            if (NO) {  // v47：完全停止自动滚动，先验证刷新能否把模型层填上
                 scrollStep((id)gRankView);
             }
             if (tick % 10 == 0) {         // 5s 输出一次
                 flushScanResults();
+            }
+            // v47：主动触发刷新，让 App 重新拉数据，把模型层填满
+            if (tick % 40 == 0) {         // 20s 一次
+                @try {
+                    id vc = [gRankView valueForKey:@"viewController"];
+                    if (vc && oRLDC2) {
+                        ((void (*)(id, SEL))oRLDC2)(vc, @selector(onRefreshData));
+                        wlog(LOG_CURVE, @"[REFRESH] 已触发 onRefreshData");
+                        // 2 秒后看模型有没有被填上
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                                       dispatch_get_main_queue(), ^{
+                            @try {
+                                id mi = nil;
+                                @try { mi = [vc valueForKey:@"mInfoModel"]; } @catch (NSException *e) {}
+                                wlog(LOG_CURVE, @"[REFRESH] mInfoModel = %@", dumpObjectFull(mi));
+                                id ds = nil;
+                                @try { ds = [vc valueForKey:@"rankListDataSource"]; } @catch (NSException *e) {}
+                                wlog(LOG_CURVE, @"[REFRESH] dataSource = %@", dumpObjectFull(ds));
+                            } @catch (NSException *e) {}
+                        });
+                    }
+                } @catch (NSException *e) {}
             }
             // v46：直接从 controller 取 rankListDataSource（RankListModel）并 dump
             if (tick % 20 == 0) {         // 10s 一次
