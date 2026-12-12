@@ -408,7 +408,55 @@ static id h25(id s, SEL c, long long idx) {
     return r;
 }
 
-/* ---------------- v13：CaptialFlowViewController（注意官方拼写） ---------------- */
+/* ---------------- v14：FundTrendLineView 才是曲线 ------------------ */
+
+static IMP o29=NULL,o30=NULL,o31=NULL,o32=NULL;
+
+// 折线数据项 —— 核心
+static void h29(id s, SEL c, id items) {
+    @try {
+        NSString *d = dumpObjectFull(items);
+        wlog(LOG_CURVE, @"\n########## FundTrendLineView setLineItems ##########\n%@", d);
+        @try {
+            [d writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.txt"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+        // 同时尝试直接序列化成 JSON
+        @try {
+            if ([items isKindOfClass:[NSArray class]]) {
+                NSData *jd = [NSJSONSerialization dataWithJSONObject:@{@"lineItems": items}
+                                                             options:NSJSONWritingPrettyPrinted error:nil];
+                if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.json"] atomically:YES];
+            }
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o29) ((void (*)(id, SEL, id))o29)(s, c, items);
+}
+
+static void h30(id s, SEL c) {
+    @try {
+        NSString *wc = nil;
+        @try { wc = [s valueForKey:@"windcode"]; } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"\n[FTLV] requestFundDayKLineData  windcode=%@", wc ?: @"?");
+    } @catch (NSException *e) {}
+    if (o30) ((void (*)(id, SEL))o30)(s, c);
+}
+
+static void h31(id s, SEL c, id a1, long long rt) {
+    @try {
+        wlog(LOG_CURVE, @"\n########## [FTLV] onSpeedUpReceive rt=%lld ##########\n%@", rt, dumpObjectFull(a1));
+        @try {
+            [dumpObjectFull(a1) writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.txt"]
+                                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (o31) ((void (*)(id, SEL, id, long long))o31)(s, c, a1, rt);
+}
+
+static void h32(id s, SEL c, id code) {
+    @try { wlog(LOG_CURVE, @"[FTLV] setWindcode: %@", code); } @catch (NSException *e) {}
+    if (o32) ((void (*)(id, SEL, id))o32)(s, c, code);
+}
 
 static IMP o26=NULL,o27=NULL,o28=NULL;
 
@@ -762,6 +810,17 @@ static void installHooks(void) {
         o26 = swz(cfvc, "viewDidLoad", (IMP)h26);
         o27 = swz(cfvc, "viewWillAppear:", (IMP)h27);
         wlog(LOG_MET, @"v13 CFVC: didLoad=%d willAppear=%d", o26 != NULL, o27 != NULL);
+    }
+
+    // v14：FundTrendLineView（真正的曲线视图）
+    Class ftlv = objc_getClass("FundTrendLineView");
+    if (ftlv) {
+        o29 = swz(ftlv, "setLineItems:", (IMP)h29);
+        o30 = swz(ftlv, "requestFundDayKLineData", (IMP)h30);
+        o31 = swz(ftlv, "onSpeedUpReceive:responseType:", (IMP)h31);
+        o32 = swz(ftlv, "setWindcode:", (IMP)h32);
+        wlog(LOG_MET, @"v14 FTLV: items=%d req=%d recv=%d code=%d",
+             o29!=NULL, o30!=NULL, o31!=NULL, o32!=NULL);
     }
 
     // 起 HTTP 线程
