@@ -411,6 +411,45 @@ static id h25(id s, SEL c, long long idx) {
 static void cacheCurve(id view);
 static void cacheCapsule(id view);
 
+/* ---------------- v45：RankListDetailsController 数据入口 ---------------- */
+
+static IMP oRLDC = NULL, oRLDC2 = NULL, oRLDC3 = NULL;
+
+// 数据到达
+static void hRLDC(id s, SEL c, id d, long long rt) {
+    @try {
+        NSMutableString *o = [NSMutableString stringWithFormat:
+            @"\n########## [RLDC] onSpeedUpReceive rt=%lld ##########\n%@", rt, dumpObjectFull(d)];
+        @try {
+            id ds = [s valueForKey:@"rankListDataSource"];
+            [o appendFormat:@"\n--- rankListDataSource ---\n%@\n", dumpObjectFull(ds)];
+        } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"%@", o);
+        @try {
+            [o writeToFile:[OUT_DIR stringByAppendingPathComponent:@"rldc.txt"]
+               atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (oRLDC) ((void (*)(id, SEL, id, long long))oRLDC)(s, c, d, rt);
+}
+
+// 主动刷新
+static void hRLDC2(id s, SEL c) {
+    @try { wlog(LOG_CURVE, @"[RLDC] onRefreshData"); } @catch (NSException *e) {}
+    if (oRLDC2) ((void (*)(id, SEL))oRLDC2)(s, c);
+}
+
+static void hRLDC3(id s, SEL c) {
+    @try {
+        wlog(LOG_CURVE, @"[RLDC] refreshScreenData");
+        @try {
+            id ds = [s valueForKey:@"rankListDataSource"];
+            wlog(LOG_CURVE, @"  rankListDataSource = %@", dumpObjectFull(ds));
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (oRLDC3) ((void (*)(id, SEL))oRLDC3)(s, c);
+}
+
 /* ---------------- v43：cell 生成 hook ---------------- */
 
 static IMP oCell = NULL;
@@ -448,6 +487,7 @@ static NSString *gIndustryTime = nil;
 static UIView *gRankView = nil;
 static NSArray *rebuildTable(id rankView);   // 前置声明
 static void dumpClassMethods(const char *name);
+static IMP swz(Class cls, const char *selName, IMP newImp);
 static CGFloat gScrollY = 0;
 static NSMutableDictionary *gScanRowsDict = nil;   // 行首文本 -> 整行
 static int gScanPass = 0;
@@ -792,6 +832,16 @@ static void autoScan(void) {
                 dumpClassMethods("RankListDetailsController");
                 dumpClassMethods("MultipleTableView");
                 wlog(LOG_MET, @"v44 已 dump RankListDetailsController");
+
+                // v45：挂数据入口
+                Class rldc = objc_getClass("RankListDetailsController");
+                if (rldc) {
+                    oRLDC  = swz(rldc, "onSpeedUpReceive:responseType:", (IMP)hRLDC);
+                    oRLDC2 = swz(rldc, "onRefreshData", (IMP)hRLDC2);
+                    oRLDC3 = swz(rldc, "refreshScreenData", (IMP)hRLDC3);
+                    wlog(LOG_MET, @"v45 RLDC hooks: recv=%d refresh=%d screen=%d",
+                         oRLDC != NULL, oRLDC2 != NULL, oRLDC3 != NULL);
+                }
             }
         }
     } @catch (NSException *e) {}
