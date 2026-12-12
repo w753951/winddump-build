@@ -605,6 +605,7 @@ static NSString *cellValueOf(id cell) {
 
 // 一次遍历 unitModelByCodeDict → sectionItem → indicatorCellDict，返回 124 行
 // 行格式：[名称, 代码, 指标0值, 指标1值, ...]（指标顺序 = ds.indicatorList）
+static void ensureProbeIds(void);   // v61 前置声明
 static NSArray *collectIndustryFromModel(id ds) {
     NSMutableArray *rows = [NSMutableArray array];
     @try {
@@ -656,7 +657,8 @@ static NSArray *collectIndustryFromModel(id ds) {
                         if ([ks isEqualToString:@"131"] && val.length) name = val;
                     }
                 }
-                for (id ind in indicators) {
+                ensureProbeIds();
+                for (id ind in gProbeIds) {
                     NSString *ks = [ind isKindOfClass:[NSNumber class]] ? [(NSNumber *)ind stringValue]
                                                                        : stringOfAny(ind);
                     [vals addObject:byInd[ks] ?: @""];
@@ -677,7 +679,15 @@ static NSArray *collectIndustryFromModel(id ds) {
 }
 
 // 模型层结果落盘 + 覆盖 /industry 数据源（v59：按周期隔离累积）
+static NSArray *gProbeIds = nil;                    // v61：固定输出列（含探测区间）
 static NSMutableDictionary *gAccumByPeriod = nil;   // @(period) -> {code: row}
+
+static void ensureProbeIds(void) {
+    if (gProbeIds) return;
+    NSMutableArray *a = [NSMutableArray arrayWithObjects:@131, @81, @59, @75, @4, nil];
+    for (int i = 385; i <= 405; i++) [a addObject:@(i)];
+    gProbeIds = a;
+}
 static NSMutableDictionary *gPeriodRows = nil;      // @(period) -> NSArray rows
 static NSMutableArray      *gPeriodNames = nil;     // [周期名]，从分段控件读
 
@@ -817,7 +827,7 @@ static int gSubAllTries = 0;
 
 static id   gPeriodSeg  = nil;    // 周期分段控件
 static int  gPeriodStep = 0;      // 扫描步数，0..10
-static BOOL gPeriodDone = NO;
+static BOOL gPeriodDone = YES;   // v61：先关掉轮扫，改成按 ID 全集订阅
 
 static NSString *segText(id sg) {
     if (!sg) return @"?";
@@ -949,10 +959,8 @@ static void subscribeAllIndustry(id ds) {
         id args = [[subCls alloc] init];
         @try { [args setValue:codeList forKey:@"WindCodes"]; }
         @catch (NSException *e) { wlog(LOG_REQ, @"[SUBALL] 设 WindCodes 失败: %@", e.reason); return; }
-        NSMutableArray *inds = [NSMutableArray arrayWithObjects:
-                                @131, @390, @391, @389, @81, @59, @75, @4, nil];
-        for (int probe = 463; probe <= 470; probe++) [inds addObject:@(probe)];
-        @try { [args setValue:inds forKey:@"SubArray"]; } @catch (NSException *e) {}
+        ensureProbeIds();
+        @try { [args setValue:gProbeIds forKey:@"SubArray"]; } @catch (NSException *e) {}
         @try { [args setValue:@(7) forKey:@"requestType"]; } @catch (NSException *e) {}
         @try {
             id vc = [gRankView valueForKey:@"viewController"];
@@ -1959,7 +1967,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v60 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v61 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2261,10 +2269,12 @@ static void installHooks(void) {
                                     @catch (NSException *e) {}
                                 }
                                 static NSString *lastDesc = nil;
-                                NSString *desc = [NSString stringWithFormat:@"p=%d ind=%@ hdr=%@",
-                                    curP,
-                                    stringOfAny(ivarObjectNamed(ds, "indicatorList")),
-                                    stringOfAny(ivarObjectNamed(ds, "headerTitleList"))];
+                                NSMutableString *indStr = [NSMutableString string];
+                                id il = ivarObjectNamed(ds, "indicatorList");
+                                if ([il isKindOfClass:[NSArray class]])
+                                    for (id iv in (NSArray *)il) [indStr appendFormat:@"%@,", stringOfAny(iv)];
+                                NSString *desc = [NSString stringWithFormat:@"p=%d ids=[%@] probe=%lu",
+                                    curP, indStr, (unsigned long)gProbeIds.count];
                                 if (!lastDesc || ![lastDesc isEqualToString:desc]) {
                                     wlog(LOG_CURVE, @"[DSINFO] %@", desc);
                                     lastDesc = [desc copy];
@@ -2287,9 +2297,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v60 周期切换诊断 + 463..470 指标探测");
+    wlog(LOG_MET, @"v61 全 ID 订阅（385..405）+ 固定列输出");
 
-    wlog(LOG_MET, @"v60 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v61 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
