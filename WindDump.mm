@@ -783,6 +783,15 @@ static void autoScan(void) {
             NSArray *wins = [[UIApplication sharedApplication] windows];
             for (UIWindow *w in wins) scanViewTreeAuto(w, 0);
             dumpClassInventory();
+
+            // v44：类懒加载，等它出现后再 dump 方法表
+            static BOOL dumpedRLDC = NO;
+            if (!dumpedRLDC && objc_getClass("RankListDetailsController")) {
+                dumpedRLDC = YES;
+                dumpClassMethods("RankListDetailsController");
+                dumpClassMethods("MultipleTableView");
+                wlog(LOG_MET, @"v44 已 dump RankListDetailsController");
+            }
         }
     } @catch (NSException *e) {}
 }
