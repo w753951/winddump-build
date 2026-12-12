@@ -408,6 +408,62 @@ static id h25(id s, SEL c, long long idx) {
     return r;
 }
 
+/* ---------------- v22：曲线数据结构化缓存 ---------------- */
+
+static NSArray *gCurveLines = nil;   // [{name, points:[{x,y}]}, ...]
+static NSString *gCurveTime2 = nil;
+static NSInteger gCurveCount = 0;
+
+static NSArray *convertLine(id arr) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (![arr isKindOfClass:[NSArray class]]) return out;
+    for (id it in (NSArray *)arr) {
+        @autoreleasepool {
+            @try {
+                id x = nil, y = nil;
+                @try { x = [it valueForKey:@"x"]; } @catch (NSException *e) {}
+                @try { y = [it valueForKey:@"y"]; } @catch (NSException *e) {}
+                if (x && y && x != [NSNull null]) {
+                    [out addObject:@{ @"x": [x description], @"y": y }];
+                }
+            } @catch (NSException *e) {}
+        }
+    }
+    return out;
+}
+
+static void cacheCurve(id view) {
+    @try {
+        NSArray *names = @[@"机构", @"主力", @"大户", @"散户"];
+        const char *keys[] = {"money1Netins","money2Netins","money3Netins","money4Netins"};
+        NSMutableArray *lines = [NSMutableArray array];
+        NSInteger maxPts = 0;
+        for (int i = 0; i < 4; i++) {
+            id arr = nil;
+            @try { arr = [view valueForKey:@(keys[i])]; } @catch (NSException *e) {}
+            NSArray *pts = convertLine(arr);
+            if ((NSInteger)pts.count > maxPts) maxPts = (NSInteger)pts.count;
+            [lines addObject:@{ @"name": names[i], @"count": @(pts.count), @"points": pts }];
+        }
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        [gLock lock];
+        gCurveLines = lines;
+        gCurveTime2 = [df stringFromDate:[NSDate date]];
+        gCurveCount = maxPts;
+        [gLock unlock];
+
+        // 落盘
+        @try {
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:
+                          @{ @"time": gCurveTime2 ?: @"", @"count": @(maxPts), @"lines": lines }
+                                                          options:NSJSONWritingPrettyPrinted error:nil];
+            if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.json"] atomically:YES];
+        } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"[CURVE] 已缓存 %ld 点 × %lu 条线", (long)maxPts, (unsigned long)lines.count);
+    } @catch (NSException *e) {}
+}
+
 /* ---------------- v20：MoneyFlowMoneyFlowView 曲线数据 ---------------- */
 
 static IMP o40=NULL,o41=NULL,o42=NULL,o43=NULL,o44=NULL,o45=NULL,o46=NULL,o47=NULL;
@@ -425,6 +481,7 @@ static void h40(id s, SEL c, id d) {
     if (o40) ((void (*)(id, SEL, id))o40)(s, c, d);
 }
 static void h41(id s, SEL c, id d, long long rt) {
+    @try { cacheCurve(s); } @catch (NSException *e) {}
     @try {
         saveCurve([NSString stringWithFormat:@"MFMFV onSpeedUpReceive rt=%lld", rt], dumpObjectFull(d));
         // 顺手把四个 money 值打出来
@@ -761,18 +818,19 @@ static NSData *handlePath(NSString *path) {
 
     if ([p isEqualToString:@"/curve"]) {
         [gLock lock];
-        NSString *raw = gCurveRaw;
-        NSString *t = gCurveTime;
+        NSArray *lines = gCurveLines;
+        NSString *t = gCurveTime2 ?: gCurveTime;
+        NSInteger cnt = gCurveCount;
         int hit = gCurveHit;
         [gLock unlock];
-        if (!raw) {
+        if (!lines) {
             return jsonResponse(@{ @"code": @(-3),
                                    @"msg": @"还没有曲线数据。请进入资金流向页并切换一次 tab。" });
         }
         return jsonResponse(@{ @"code": @0,
                                @"time": t ?: @"",
-                               @"hits": @(hit),
-                               @"raw": raw });
+                               @"count": @(cnt),
+                               @"lines": lines });
     }
 
     if ([p isEqualToString:@"/fundflow"]) {
