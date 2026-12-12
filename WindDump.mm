@@ -408,6 +408,64 @@ static id h25(id s, SEL c, long long idx) {
     return r;
 }
 
+/* ---------------- v18：IndustryAndConceptCapsuleView 曲线数据 ---------------- */
+
+static IMP o36=NULL,o37=NULL,o38=NULL,o39=NULL;
+
+// 数据到达
+static void h36(id s, SEL c, id a1, long long rt) {
+    @try {
+        NSMutableString *o = [NSMutableString stringWithFormat:
+            @"\n########## [CAPSULE] onSpeedUpReceive rt=%lld ##########\n", rt];
+        [o appendFormat:@"入参: %@\n", dumpObjectFull(a1)];
+        @try {
+            id md = [s valueForKey:@"modelDict"];
+            [o appendFormat:@"\n_modelDict: %@\n", dumpObjectFull(md)];
+            if ([md isKindOfClass:[NSDictionary class]]) {
+                NSData *jd = [NSJSONSerialization dataWithJSONObject:md options:NSJSONWritingPrettyPrinted error:nil];
+                if (jd) [jd writeToFile:[OUT_DIR stringByAppendingPathComponent:@"modelDict.json"] atomically:YES];
+            }
+        } @catch (NSException *e) {}
+        @try {
+            id up = [s valueForKey:@"upWindcodelist"];
+            id dn = [s valueForKey:@"downWindcodelist"];
+            id rc = [s valueForKey:@"rspCodes"];
+            [o appendFormat:@"\nupWindcodelist   = %@\ndownWindcodelist = %@\nrspCodes = %@\n", up, dn, rc];
+        } @catch (NSException *e) {}
+        wlog(LOG_CURVE, @"%@", o);
+        [o writeToFile:[OUT_DIR stringByAppendingPathComponent:@"curve.txt"]
+            atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } @catch (NSException *e) {}
+    if (o36) ((void (*)(id, SEL, id, long long))o36)(s, c, a1, rt);
+}
+
+// 订阅
+static void h37(id s, SEL c, id list) {
+    @try {
+        wlog(LOG_CURVE, @"\n[CAPSULE] watchIndicatorWithWindcodeList: %s\n%@",
+             list ? object_getClassName(list) : "nil", dumpObjectFull(list));
+    } @catch (NSException *e) {}
+    if (o37) ((void (*)(id, SEL, id))o37)(s, c, list);
+}
+
+// 请求排序
+static void h38(id s, SEL c, id name, int sortID, int dirID, long long obs) {
+    @try {
+        wlog(LOG_CURVE, @"[CAPSULE] requestCollating sector=%@ sortID=%d dir=%d obs=%lld",
+             name, sortID, dirID, obs);
+    } @catch (NSException *e) {}
+    if (o38) ((void (*)(id, SEL, id, int, int, long long))o38)(s, c, name, sortID, dirID, obs);
+}
+
+// 画每条线：title + money
+static id h39(id s, SEL c, id title, id money, double a3, double a4, BOOL up, int idx) {
+    @try {
+        wlog(LOG_CURVE, @"\n[CAPSULE] creatLineView  title=%@  money=%@  a3=%f a4=%f up=%d index=%d",
+             title, money, a3, a4, (int)up, idx);
+    } @catch (NSException *e) {}
+    return o39 ? ((id (*)(id, SEL, id, id, double, double, BOOL, int))o39)(s, c, title, money, a3, a4, up, idx) : nil;
+}
+
 /* ---------------- v16：递归 dump 视图树，直接找曲线视图 ---------------- */
 
 static void dumpViewTree(UIView *v, int depth, NSMutableString *out) {
@@ -915,6 +973,17 @@ static void installHooks(void) {
     // v17：dump 曲线候选类的方法表
     dumpClassMethods("IndustryAndConceptCapsuleView");
     dumpClassMethods("IndexCapsuleView");
+
+    // v18：曲线数据
+    Class capv = objc_getClass("IndustryAndConceptCapsuleView");
+    if (capv) {
+        o36 = swz(capv, "onSpeedUpReceive:responseType:", (IMP)h36);
+        o37 = swz(capv, "watchIndicatorWithWindcodeList:", (IMP)h37);
+        o38 = swz(capv, "requestCollatingSequence:sortID:directionID:observerID:", (IMP)h38);
+        o39 = swz(capv, "creatLineViewWithTitle:andMoney:andOriginY:andCapsuleWidth:isUp:andIndex:", (IMP)h39);
+        wlog(LOG_MET, @"v18 CAPSULE: recv=%d watch=%d req=%d line=%d",
+             o36!=NULL, o37!=NULL, o38!=NULL, o39!=NULL);
+    }
 
     // 起 HTTP 线程
     pthread_t th;
