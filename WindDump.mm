@@ -2453,6 +2453,130 @@ static NSData *cmdCells(int tblIndex, int maxRows, int mode) {
     return jsonResponse(@{ @"code": @0, @"t": @(tblIndex), @"count": @(rows.count), @"rows": rows });
 }
 
+/* ================= v75：程序化选中列表行 / 自动返回 =================
+   自选股列表的行是普通 UIView（IndcatorView 之类），不是 UIControl，tap 打不开。
+   这里直接走 tableView / collectionView 的 delegate 回调：didSelectRow/ItemAtIndexPath。 */
+
+static UITableView *nearestTableOf(UIView *v) {
+    UIView *cur = v;
+    int g = 0;
+    while (cur && g++ < 40) {
+        if ([cur isKindOfClass:[UITableView class]]) return (UITableView *)cur;
+        cur = cur.superview;
+    }
+    return nil;
+}
+
+static UICollectionView *nearestCollectionOf(UIView *v) {
+    UIView *cur = v;
+    int g = 0;
+    while (cur && g++ < 40) {
+        if ([cur isKindOfClass:[UICollectionView class]]) return (UICollectionView *)cur;
+        cur = cur.superview;
+    }
+    return nil;
+}
+
+static NSData *cmdSelect(int x, int y) {
+    __block BOOL ok = NO;
+    __block NSString *hitCls = nil, *detail = nil, *kind = nil;
+    __block int sec = -1, row = -1;
+    runOnMain(^{
+        @try {
+            UIWindow *key = keyWindowNow();
+            if (!key) { detail = @"拿不到 keyWindow"; return; }
+            CGPoint pt = CGPointMake(x, y);
+            UIView *v = nil;
+            @try { v = [key hitTest:pt withEvent:nil]; } @catch (NSException *e) {}
+            if (!v) { detail = @"hitTest 为空"; return; }
+            hitCls = NSStringFromClass([v class]);
+
+            UITableView *tv = nearestTableOf(v);
+            if (tv) {
+                kind = @"table";
+                CGPoint p = [tv convertPoint:pt fromView:key];
+                NSIndexPath *ip = [tv indexPathForRowAtPoint:p];
+                if (!ip) { detail = @"该点不在任何行"; return; }
+                sec = (int)ip.section; row = (int)ip.row;
+                id del = tv.delegate;
+                if ([del respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+                    [del tableView:tv didSelectRowAtIndexPath:ip];
+                    ok = YES;
+                } else detail = @"delegate 未实现 didSelectRowAtIndexPath";
+                @try { [tv deselectRowAtIndexPath:ip animated:NO]; } @catch (NSException *e) {}
+                return;
+            }
+
+            UICollectionView *cv = nearestCollectionOf(v);
+            if (cv) {
+                kind = @"collection";
+                CGPoint p = [cv convertPoint:pt fromView:key];
+                NSIndexPath *ip = [cv indexPathForItemAtPoint:p];
+                if (!ip) { detail = @"该点不在任何 item"; return; }
+                sec = (int)ip.section; row = (int)ip.row;
+                id del = cv.delegate;
+                if ([del respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
+                    [del collectionView:cv didSelectItemAtIndexPath:ip];
+                    ok = YES;
+                } else detail = @"delegate 未实现 didSelectItemAtIndexPath";
+                @try { [cv deselectItemAtIndexPath:ip animated:NO]; } @catch (NSException *e) {}
+                return;
+            }
+            detail = @"这一点不在任何表格里";
+        } @catch (NSException *e) { detail = e.reason ?: @"异常"; }
+    });
+    if (ok) return jsonResponse(@{ @"code": @0, @"selected": @(YES), @"kind": kind ?: @"",
+                                   @"x": @(x), @"y": @(y), @"hit": hitCls ?: @"",
+                                   @"section": @(sec), @"row": @(row) });
+    return jsonResponse(@{ @"code": @(-14), @"msg": detail ?: @"选中失败",
+                           @"hit": hitCls ?: @"", @"x": @(x), @"y": @(y) });
+}
+
+/* 找最顶层的 UINavigationController */
+static UINavigationController *topNavController(UIViewController *root) {
+    UIViewController *vc = root;
+    int g = 0;
+    while (vc && g++ < 20) {
+        if ([vc isKindOfClass:[UITabBarController class]]) {
+            vc = ((UITabBarController *)vc).selectedViewController;
+            continue;
+        }
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            UINavigationController *nav = (UINavigationController *)vc;
+            if (nav.presentedViewController) { vc = nav.presentedViewController; continue; }
+            return nav;
+        }
+        if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
+        return nil;
+    }
+    return nil;
+}
+
+static NSData *cmdBack(void) {
+    __block BOOL ok = NO;
+    __block NSString *how = @"";
+    runOnMain(^{
+        @try {
+            UIWindow *key = keyWindowNow();
+            if (!key) return;
+            UINavigationController *nav = topNavController(key.rootViewController);
+            if (nav && nav.viewControllers.count > 1) {
+                [nav popViewControllerAnimated:NO];
+                ok = YES; how = @"nav.pop";
+                return;
+            }
+            UIViewController *top = key.rootViewController;
+            int g = 0;
+            while (top.presentedViewController && g++ < 10) top = top.presentedViewController;
+            if (top && top != key.rootViewController) {
+                [top dismissViewControllerAnimated:NO completion:nil];
+                ok = YES; how = @"dismiss";
+            }
+        } @catch (NSException *e) {}
+    });
+    return jsonResponse(@{ @"code": ok ? @0 : @(-15), @"back": @(ok), @"how": how ?: @"" });
+}
+
 /* v71：/curve 每次都从视图重读，不复用上一次的解析结果 */
 static BOOL refreshCurveNow(void) {
     __block BOOL ok = NO;
@@ -2505,7 +2629,9 @@ static NSData *handlePath(NSString *path) {
              "GET /cmd?op=tap&x=408&y=289       按坐标点控件\n"
              "GET /cmd?op=open_fundflow        打开资金流向页\n"
              "GET /cmd?op=tables               列出当前页面所有表格（索引/类名/行数）\n"
-             "GET /cmd?op=cells&t=0&max=120    直读第 t 个表格的全部行文本（不滚动）\n",
+             "GET /cmd?op=cells&t=0&max=120    直读第 t 个表格的全部行文本（不滚动）\n"
+             "GET /cmd?op=select&x=96&y=228    选中列表某行（走 delegate，专治非 UIControl 的行）\n"
+             "GET /cmd?op=back                返回上一页\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -2578,6 +2704,18 @@ static NSData *handlePath(NSString *path) {
             if (mx <= 0 || mx > 600) mx = 120;
             return cmdCells(t, mx, md);
         }
+        if ([op isEqualToString:@"select"]) {
+            int sx = -1, sy = -1;
+            for (NSString *kv in [query componentsSeparatedByString:@"&"]) {
+                NSArray *parts = [kv componentsSeparatedByString:@"="];
+                if (parts.count != 2) continue;
+                if ([parts[0] isEqualToString:@"x"]) sx = [parts[1] intValue];
+                if ([parts[0] isEqualToString:@"y"]) sy = [parts[1] intValue];
+            }
+            if (sx < 0 || sy < 0) return jsonResponse(@{ @"code": @(-9), @"msg": @"需要 x 和 y 参数" });
+            return cmdSelect(sx, sy);
+        }
+        if ([op isEqualToString:@"back"]) return cmdBack();
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab / tap / tables / cells" });
     }
 
@@ -2790,7 +2928,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v74 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v75 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -3146,9 +3284,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v74 tables+cells /curve 每次重读 + time 为读取时刻");
+    wlog(LOG_MET, @"v75 select+back tables+cells /curve 每次重读 + time 为读取时刻");
 
-    wlog(LOG_MET, @"v74 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v75 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
