@@ -856,13 +856,7 @@ static int gSubAllTries = 0;
 
 static id   gPeriodSeg  = nil;    // 周期分段控件
 static int  gPeriodStep = 0;      // 扫描步数，0..10
-static BOOL gPeriodDone = YES;   // v73：默认不自动轮扫，必须显式请求（避免盘中偷偷切你的 tab）
-static volatile BOOL gSweepRequested = NO;   // /cmd?op=refresh_multi 置位
-static volatile NSTimeInterval gLastTouchAt = 0;
-static NSTimeInterval idleSeconds(void) {
-    if (gLastTouchAt <= 0) return 9999.0;
-    return [NSDate timeIntervalSinceReferenceDate] - gLastTouchAt;
-}
+static BOOL gPeriodDone = NO;    // v62：重开轮扫，每周期停 30 秒
 
 static NSString *segText(id sg) {
     if (!sg) return @"?";
@@ -951,8 +945,6 @@ static void dumpIvarNames(const char *clsName) {
 static void drivePeriodSweep(void) {
     @try {
         if (!gPeriodSeg || gPeriodDone) return;
-        if (!gSweepRequested) return;            // 没被请求就绝不动 UI
-        if (idleSeconds() < 15.0) return;        // 用户 15 秒内有触摸，先不动
         if (gPeriodStep >= 10) {
             gPeriodDone = YES;
             // 扫描结束，切回「当日实时」，别把用户界面留在别的周期上
@@ -2316,6 +2308,151 @@ static NSData *cmdOpenFundflow(void) {
                            @"hint": hasCurve ? @"" : @"已点按钮，但 /curve 仍无数据；可改用 /cmd?op=tap&x=&y= 试另一坐标" });
 }
 
+/* ================= v74：任意表格全量直读（不滚动） =================
+   思路：UITableView / UICollectionView 只创建可见 cell，但 dataSource 能对任意
+   indexPath 现场构造 cell —— 直接问 dataSource 要每一行的 cell，再读它的 UILabel 文本。
+   不滚动、不碰主线程循环，规避 v56 自动滚动卡死的坑。 */
+
+static void collectAllTables(id root, NSMutableArray *out) {
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    int guard = 0;
+    while (stack.count && guard++ < 30000) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UITableView class]] || [v isKindOfClass:[UICollectionView class]])
+            [out addObject:v];
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+}
+
+static NSString *labelTextOf(UIView *v) {
+    @try {
+        if ([v isKindOfClass:[UILabel class]]) {
+            NSString *t = [(UILabel *)v text];
+            return t.length ? t : nil;
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+static NSArray *textsOfCell(UIView *cell) {
+    NSMutableArray *a = [NSMutableArray array];
+    if (!cell) return a;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:cell];
+    int guard = 0;
+    while (stack.count && guard++ < 400) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        NSString *t = labelTextOf(v);
+        if (t) [a addObject:t];
+        NSArray *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--) [stack addObject:subs[i]];
+    }
+    return a;
+}
+
+static NSData *cmdTables(void) {
+    __block NSMutableArray *tables = [NSMutableArray array];
+    runOnMain(^{
+        @try {
+            UIWindow *key = keyWindowNow();
+            if (!key) return;
+            NSMutableArray *list = [NSMutableArray array];
+            collectAllTables(key, list);
+            int idx = 0;
+            for (UIView *v in list) {
+                NSMutableDictionary *d = [NSMutableDictionary dictionary];
+                d[@"i"] = @(idx);
+                d[@"cls"] = NSStringFromClass([v class]);
+                d[@"rect"] = @{ @"x": @(v.frame.origin.x), @"y": @(v.frame.origin.y),
+                                @"w": @(v.frame.size.width), @"h": @(v.frame.size.height) };
+                if ([v isKindOfClass:[UITableView class]]) {
+                    UITableView *tv = (UITableView *)v;
+                    d[@"sections"] = @([tv numberOfSections]);
+                    NSInteger total = 0;
+                    for (NSInteger s = 0; s < [tv numberOfSections]; s++)
+                        total += [tv numberOfRowsInSection:s];
+                    d[@"rows"] = @(total);
+                } else if ([v isKindOfClass:[UICollectionView class]]) {
+                    UICollectionView *cv = (UICollectionView *)v;
+                    d[@"sections"] = @([cv numberOfSections]);
+                    NSInteger total = 0;
+                    for (NSInteger s = 0; s < [cv numberOfSections]; s++)
+                        total += [cv numberOfItemsInSection:s];
+                    d[@"rows"] = @(total);
+                    d[@"contentH"] = @(cv.contentSize.height);
+                }
+                d[@"contentH"] = d[@"contentH"] ?: @([(UIScrollView *)v contentSize].height);
+                [tables addObject:d];
+                idx++;
+            }
+        } @catch (NSException *e) {}
+    });
+    return jsonResponse(@{ @"code": @0, @"count": @(tables.count), @"tables": tables });
+}
+
+static NSData *cmdCells(int tblIndex, int maxRows, int mode) {
+    __block NSMutableArray *rows = [NSMutableArray array];
+    __block NSString *err = nil;
+    runOnMain(^{
+        @try {
+            UIWindow *key = keyWindowNow();
+            if (!key) { err = @"拿不到 keyWindow"; return; }
+            NSMutableArray *list = [NSMutableArray array];
+            collectAllTables(key, list);
+            if (tblIndex < 0 || tblIndex >= (int)list.count) {
+                err = [NSString stringWithFormat:@"表格索引超界，共 %lu 个", (unsigned long)list.count];
+                return;
+            }
+            UIView *v = list[tblIndex];
+            int emitted = 0;
+            if ([v isKindOfClass:[UITableView class]]) {
+                UITableView *tv = (UITableView *)v;
+                id ds = tv.dataSource;
+                if (!ds) { err = @"没有 dataSource"; return; }
+                for (NSInteger s = 0; s < (NSInteger)[tv numberOfSections] && emitted < maxRows; s++) {
+                    NSInteger n = [tv numberOfRowsInSection:s];
+                    for (NSInteger r = 0; r < n && emitted < maxRows; r++) {
+                        NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:s];
+                        UITableViewCell *cell = nil;
+                        @try {
+                            if ([ds respondsToSelector:@selector(tableView:cellForRowAtIndexPath:)])
+                                cell = [ds tableView:tv cellForRowAtIndexPath:ip];
+                        } @catch (NSException *e) {}
+                        NSArray *texts = textsOfCell(cell);
+                        if (texts.count == 0) continue;
+                        [rows addObject:@{ @"s": @(s), @"r": @(r), @"t": texts }];
+                        emitted++;
+                    }
+                }
+            } else if ([v isKindOfClass:[UICollectionView class]]) {
+                UICollectionView *cv = (UICollectionView *)v;
+                id ds = cv.dataSource;
+                if (!ds) { err = @"没有 dataSource"; return; }
+                for (NSInteger s = 0; s < (NSInteger)[cv numberOfSections] && emitted < maxRows; s++) {
+                    NSInteger n = [cv numberOfItemsInSection:s];
+                    for (NSInteger r = 0; r < n && emitted < maxRows; r++) {
+                        NSIndexPath *ip = [NSIndexPath indexPathForItem:r inSection:s];
+                        UICollectionViewCell *cell = nil;
+                        @try {
+                            if ([ds respondsToSelector:@selector(collectionView:cellForItemAtIndexPath:)])
+                                cell = [ds collectionView:cv cellForItemAtIndexPath:ip];
+                        } @catch (NSException *e) {}
+                        NSArray *texts = textsOfCell(cell);
+                        if (texts.count == 0) continue;
+                        [rows addObject:@{ @"s": @(s), @"r": @(r), @"t": texts }];
+                        emitted++;
+                    }
+                }
+            } else {
+                err = @"不是表格";
+            }
+        } @catch (NSException *e) { err = e.reason ?: @"异常"; }
+    });
+    if (err) return jsonResponse(@{ @"code": @(-7), @"msg": err });
+    return jsonResponse(@{ @"code": @0, @"t": @(tblIndex), @"count": @(rows.count), @"rows": rows });
+}
+
 /* v71：/curve 每次都从视图重读，不复用上一次的解析结果 */
 static BOOL refreshCurveNow(void) {
     __block BOOL ok = NO;
@@ -2343,172 +2480,6 @@ static BOOL refreshCurveNow(void) {
     return ok;
 }
 
-/* ================= v72：/cmd?op=fetch_period —— 不依赖 UI 事件取各周期数据 =================
-   思路：
-   1) 先查内存里已采到的周期数据（后台也能读，模型层可访问）→ 直接返回 cached:true
-   2) 需要刷新时，临时让 -[UIApplication applicationState] 返回 Active，
-      再跑几次主 RunLoop 给排队的 UIControl action 执行机会
-   3) 全程 8 秒超时，超时返回 -20 */
-
-static void (*oSendEvent)(id, SEL, UIEvent *) = NULL;
-static void hSendEvent(id s, SEL c, UIEvent *ev) {
-    @try {
-        if (ev && ev.type == UIEventTypeTouches)
-            gLastTouchAt = [NSDate timeIntervalSinceReferenceDate];
-    } @catch (NSException *e) {}
-    if (oSendEvent) oSendEvent(s, c, ev);
-}
-
-static volatile int gForceActiveState = 0;
-static NSInteger (*oAppState)(id, SEL) = NULL;
-
-static NSInteger hAppState(id s, SEL c) {
-    if (gForceActiveState) return 0;   // UIApplicationStateActive
-    return oAppState ? oAppState(s, c) : 2;
-}
-
-static int periodIndexFromName(NSString *nm) {
-    if (!nm.length) return -1;
-    if ([nm containsString:@"60"]) return 4;
-    if ([nm containsString:@"20"]) return 3;
-    if ([nm containsString:@"10"]) return 2;
-    if ([nm isEqualToString:@"5"] || [nm containsString:@"5日"]) return 1;
-    if ([nm containsString:@"当日"] || [nm containsString:@"实时"]) return 0;
-    if ([nm isEqualToString:@"0"]) return 0;
-    return -1;
-}
-
-static int countFilledRows(NSArray *rows) {
-    int f = 0;
-    for (NSArray *r in rows) {
-        if (![r isKindOfClass:[NSArray class]]) continue;
-        for (NSUInteger i = 3; i < r.count; i++)
-            if (stringOfAny(r[i]).length) { f++; break; }
-    }
-    return f;
-}
-
-/* 在主线程跑一小段 RunLoop，让排队中的 UIControl action / 定时器有机会执行 */
-static void pumpMainRunLoop(double secs) {
-    runOnMain(^{
-        @try {
-            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:secs]];
-        } @catch (NSException *e) {}
-    });
-}
-
-static NSData *cmdFetchPeriod(NSString *name, BOOL forceRefresh) {
-    int period = periodIndexFromName(name);
-    if (period < 0 || period > 4) {
-        return jsonResponse(@{ @"code": @(-9),
-                               @"msg": @"name 只支持 当日实时 / 5日 / 10日 / 20日 / 60日",
-                               @"got": name ?: @"" });
-    }
-
-    // ---- 1) 内存里已有该周期数据，直接给（后台可用） ----
-    if (!forceRefresh) {
-        NSArray *cached = nil;
-        [gLock lock];
-        cached = gPeriodRows[@(period)];
-        [gLock unlock];
-        if (cached.count >= 100) {
-            int f = countFilledRows(cached);
-            if (f >= 100) {
-                return jsonResponse(@{ @"code": @0, @"period": @(period),
-                                       @"name": kPeriodNames[period],
-                                       @"cached": @(YES), @"via": @"memory",
-                                       @"page": @"industry",
-                                       @"count": @(cached.count), @"filled": @(f),
-                                       @"rows": cached });
-            }
-        }
-    }
-
-    // ---- 2) 真正去拉一次 ----
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
-    __block NSArray *rows = nil;
-    __block int filled = 0;
-    __block BOOL switched = NO;
-    __block NSInteger origPeriod = -1;
-    __block id perSeg = nil;
-
-    gForceActiveState = 1;
-
-    runOnMain(^{
-        @try {
-            perSeg = gPeriodSeg;
-            if (!perSeg) {
-                UIWindow *k = keyWindowNow();
-                if (k) {
-                    NSArray *hits = findViewsWithText(k, @"当日实时", 30);
-                    if (!hits.count) hits = findViewsWithText(k, @"60日", 30);
-                    if (hits.count) {
-                        UIView *v = hits.firstObject;
-                        UIView *p = v;
-                        int g = 0;
-                        while (p && !gPeriodSeg && g++ < 10) {
-                            NSString *cn = NSStringFromClass([p class]);
-                            if ([cn containsString:@"SegmentedControl"]) gPeriodSeg = p;
-                            p = p.superview;
-                        }
-                        perSeg = gPeriodSeg;
-                    }
-                }
-            }
-            if (perSeg) {
-                @try { origPeriod = [[perSeg valueForKey:@"selectedSegmentIndex"] integerValue]; }
-                @catch (NSException *e) {}
-                @try {
-                    [perSeg setValue:@(period) forKey:@"selectedSegmentIndex"];
-                    if ([perSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
-                        [(UIControl *)perSeg sendActionsForControlEvents:UIControlEventValueChanged];
-                    switched = YES;
-                } @catch (NSException *e) {}
-            }
-        } @catch (NSException *e) {}
-    });
-
-    // 跑几轮 RunLoop + 等待
-    for (int i = 0; i < 4; i++) {
-        if ([deadline timeIntervalSinceNow] < 1.5) break;
-        pumpMainRunLoop(0.8);
-        [NSThread sleepForTimeInterval:0.5];
-        __block NSArray *r = nil;
-        __block int f = 0, pn = -1;
-        runOnMain(^{ r = readIndustryRowsNow(&f, &pn); });
-        if (r && pn == period && f >= 100) { rows = r; filled = f; break; }
-        if (r && !rows) { rows = r; filled = f; }
-    }
-
-    // 恢复周期与真实 applicationState
-    runOnMain(^{
-        if (perSeg && origPeriod >= 0) {
-            @try {
-                [perSeg setValue:@(origPeriod) forKey:@"selectedSegmentIndex"];
-                if ([perSeg respondsToSelector:@selector(sendActionsForControlEvents:)])
-                    [(UIControl *)perSeg sendActionsForControlEvents:UIControlEventValueChanged];
-            } @catch (NSException *e) {}
-        }
-    });
-    gForceActiveState = 0;
-
-    if (!rows) {
-        return jsonResponse(@{ @"code": @(-20),
-                               @"msg": @"请求超时, 可能 App 在后台",
-                               @"period": @(period), @"switched": @(switched) });
-    }
-
-    BOOL exact = (filled >= 100);
-    return jsonResponse(@{ @"code": @0, @"period": @(period),
-                           @"name": kPeriodNames[period],
-                           @"cached": @(NO), @"via": @"live",
-                           @"switched": @(switched),
-                           @"exact": @(exact),
-                           @"page": @"industry",
-                           @"count": @(rows.count), @"filled": @(filled),
-                           @"rows": rows });
-}
-
 static NSData *handlePath(NSString *path) {
     NSString *p = path;
     NSRange qr = [path rangeOfString:@"?"];
@@ -2533,7 +2504,8 @@ static NSData *handlePath(NSString *path) {
              "GET /cmd?op=switch_tab&name=概念  只切 tab\n"
              "GET /cmd?op=tap&x=408&y=289       按坐标点控件\n"
              "GET /cmd?op=open_fundflow        打开资金流向页\n"
-             "GET /cmd?op=fetch_period&name=20日  取指定周期（后台可用缓存）\n",
+             "GET /cmd?op=tables               列出当前页面所有表格（索引/类名/行数）\n"
+             "GET /cmd?op=cells&t=0&max=120    直读第 t 个表格的全部行文本（不滚动）\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -2576,15 +2548,8 @@ static NSData *handlePath(NSString *path) {
         if ([op isEqualToString:@"refresh_multi"]) {
             gPeriodStep = 0;
             gPeriodDone = NO;
-            gSweepRequested = YES;
             return jsonResponse(@{ @"code": @0, @"accepted": @(YES), @"eta": @(100),
-                                   @"idle_secs": @((int)idleSeconds()),
-                                   @"msg": @"已排队。只有当你 15 秒内没碰屏幕时才会真正切 tab 轮扫，约 100 秒完成。取消用 op=cancel_sweep" });
-        }
-        if ([op isEqualToString:@"cancel_sweep"]) {
-            gSweepRequested = NO;
-            gPeriodDone = YES;
-            return jsonResponse(@{ @"code": @0, @"cancelled": @(YES) });
+                                   @"msg": @"已开始轮扫 5 个周期，约 100 秒后 /multi 返回完整数据" });
         }
         if ([op isEqualToString:@"switch_tab"]) return cmdSwitchTab(tabName);
         if ([op isEqualToString:@"tap"]) {
@@ -2599,20 +2564,21 @@ static NSData *handlePath(NSString *path) {
             return cmdTap(tx, ty);
         }
         if ([op isEqualToString:@"open_fundflow"]) return cmdOpenFundflow();
-        if ([op isEqualToString:@"fetch_period"]) {
-            BOOL fr = [query rangeOfString:@"refresh=1"].location != NSNotFound;
-            return cmdFetchPeriod(tabName, fr);
+        if ([op isEqualToString:@"tables"]) return cmdTables();
+        if ([op isEqualToString:@"cells"]) {
+            int t = -1, mx = 120, md = 0;
+            for (NSString *kv in [query componentsSeparatedByString:@"&"]) {
+                NSArray *parts = [kv componentsSeparatedByString:@"="];
+                if (parts.count != 2) continue;
+                if ([parts[0] isEqualToString:@"t"]) t = [parts[1] intValue];
+                if ([parts[0] isEqualToString:@"max"]) mx = [parts[1] intValue];
+                if ([parts[0] isEqualToString:@"mode"]) md = [parts[1] intValue];
+            }
+            if (t < 0) return jsonResponse(@{ @"code": @(-9), @"msg": @"需要 t 参数，先用 op=tables 看索引" });
+            if (mx <= 0 || mx > 600) mx = 120;
+            return cmdCells(t, mx, md);
         }
-        if ([op isEqualToString:@"prefetch_all"]) {
-            // 与 refresh_multi 相同：只排队，不会在你看盘时突然切 tab
-            gPeriodStep = 0;
-            gPeriodDone = NO;
-            gSweepRequested = YES;
-            return jsonResponse(@{ @"code": @0, @"accepted": @(YES), @"eta": @(100),
-                                   @"idle_secs": @((int)idleSeconds()),
-                                   @"msg": @"已排队，等你 15 秒不动屏幕才执行；取消用 op=cancel_sweep" });
-        }
-        return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab" });
+        return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab / tap / tables / cells" });
     }
 
     if ([p isEqualToString:@"/industry"]) {
@@ -2645,11 +2611,7 @@ static NSData *handlePath(NSString *path) {
         @try { obj = [NSJSONSerialization JSONObjectWithData:fd options:0 error:nil]; }
         @catch (NSException *e) {}
         if (!obj) return jsonResponse(@{ @"code": @(-6), @"msg": @"industry_multi.json 解析失败" });
-        NSMutableDictionary *md = [obj isKindOfClass:[NSDictionary class]]
-            ? [obj mutableCopy] : [NSMutableDictionary dictionary];
-        md[@"sweeping"] = @(gSweepRequested && !gPeriodDone);
-        md[@"idle_secs"] = @((int)idleSeconds());
-        return jsonResponse(md);
+        return jsonResponse(obj);
     }
 
     if ([p isEqualToString:@"/curve"]) {
@@ -2828,7 +2790,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v73 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v74 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -2869,20 +2831,6 @@ static void installHooks(void) {
     dumpIvarNames("RankListCellModel");
 
     // v9：抓 HTTP 请求
-    // v73：记录用户最后触摸时间，轮扫据此判断「现在能不能动界面」
-    Class winCls = objc_getClass("UIWindow");
-    if (winCls) {
-        oSendEvent = (void (*)(id, SEL, UIEvent *))swz(winCls, "sendEvent:", (IMP)hSendEvent);
-        wlog(LOG_MET, @"v73 sendEvent hook: %s", oSendEvent ? "ok" : "fail");
-    }
-
-    // v72：可在 fetch_period 期间临时把 applicationState 伪装成 Active
-    Class uiAppCls = objc_getClass("UIApplication");
-    if (uiAppCls) {
-        oAppState = (NSInteger (*)(id, SEL))swz(uiAppCls, "applicationState", (IMP)hAppState);
-        wlog(LOG_MET, @"v72 applicationState hook: %s", oAppState ? "ok" : "fail");
-    }
-
     Class sess = objc_getClass("NSURLSession");
     if (sess) {
         oTask1 = swz(sess, "dataTaskWithRequest:completionHandler:", (IMP)h_task1);
@@ -3198,9 +3146,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v73 轮扫改为显式请求 + 15 秒空闲才动 UI");
+    wlog(LOG_MET, @"v74 tables+cells /curve 每次重读 + time 为读取时刻");
 
-    wlog(LOG_MET, @"v73 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v74 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
