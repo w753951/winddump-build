@@ -2552,6 +2552,105 @@ static UINavigationController *topNavController(UIViewController *root) {
     return nil;
 }
 
+/* v76：按名字切底部 tab（不依赖 /ui 里可能算错位的坐标） */
+static UITabBarController *findTabBarController(UIViewController *root) {
+    if (!root) return nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    int guard = 0;
+    while (stack.count && guard++ < 400) {
+        UIViewController *vc = [stack lastObject];
+        [stack removeLastObject];
+        if ([vc isKindOfClass:[UITabBarController class]]) return (UITabBarController *)vc;
+        if (vc.presentedViewController) [stack addObject:vc.presentedViewController];
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            for (UIViewController *c in ((UINavigationController *)vc).viewControllers) [stack addObject:c];
+        } else if ([vc isKindOfClass:[UITabBarController class]]) {
+            for (UIViewController *c in ((UITabBarController *)vc).viewControllers) [stack addObject:c];
+        }
+        for (UIViewController *c in vc.childViewControllers) [stack addObject:c];
+    }
+    return nil;
+}
+
+static NSData *cmdTab(NSString *name, int idx) {
+    __block BOOL ok = NO;
+    __block NSString *hit = nil;
+    __block int sel = -1;
+    runOnMain(^{
+        @try {
+            UIWindow *key = keyWindowNow();
+            if (!key) return;
+            UITabBarController *tb = findTabBarController(key.rootViewController);
+            if (tb) {
+                NSArray *items = tb.tabBar.items;
+                if (idx >= 0 && idx < (int)items.count) {
+                    tb.selectedIndex = idx;
+                    ok = YES; sel = idx;
+                    hit = [(UITabBarItem *)items[idx] title] ?: @"";
+                    return;
+                }
+                for (NSUInteger i = 0; i < items.count; i++) {
+                    UITabBarItem *it = items[i];
+                    if (name.length && [it.title isEqualToString:name]) {
+                        tb.selectedIndex = (NSInteger)i;
+                        ok = YES; sel = (int)i; hit = it.title;
+                        return;
+                    }
+                }
+            }
+            // 兜底：直接点 tabBar 里的控件
+            UIView *bar = tb ? tb.tabBar : nil;
+            if (bar) {
+                NSMutableArray *stack = [NSMutableArray arrayWithObject:bar];
+                int g = 0;
+                while (stack.count && g++ < 200) {
+                    UIView *v = [stack lastObject];
+                    [stack removeLastObject];
+                    NSString *t = nil;
+                    @try {
+                        if ([v isKindOfClass:[UILabel class]]) t = [(UILabel *)v text];
+                        else if ([v isKindOfClass:[UIButton class]]) t = [(UIButton *)v titleForState:UIControlStateNormal];
+                    } @catch (NSException *e) {}
+                    if (t && [t isEqualToString:name]) {
+                        UIView *cur = v;
+                        int gg = 0;
+                        while (cur && gg++ < 8) {
+                            if ([cur isKindOfClass:[UIControl class]]) {
+                                [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+                                ok = YES; hit = t;
+                                return;
+                            }
+                            cur = cur.superview;
+                        }
+                    }
+                    for (UIView *s in v.subviews) [stack addObject:s];
+                }
+            }
+        } @catch (NSException *e) {}
+    });
+    return jsonResponse(@{ @"code": ok ? @0 : @(-16), @"ok": @(ok), @"index": @(sel), @"name": hit ?: @"" });
+}
+
+/* v76：dismiss 掉所有 present 出来的页面 */
+static NSData *cmdDismiss(void) {
+    __block BOOL ok = NO;
+    runOnMain(^{
+        @try {
+            UIWindow *key = keyWindowNow();
+            if (!key) return;
+            UIViewController *vc = key.rootViewController;
+            int g = 0;
+            while (vc.presentedViewController && g++ < 10) {
+                UIViewController *p = vc.presentedViewController;
+                [p dismissViewControllerAnimated:NO completion:nil];
+                ok = YES;
+                break;
+            }
+        } @catch (NSException *e) {}
+    });
+    return jsonResponse(@{ @"code": @0, @"dismissed": @(ok) });
+}
+
 static NSData *cmdBack(void) {
     __block BOOL ok = NO;
     __block NSString *how = @"";
@@ -2631,7 +2730,9 @@ static NSData *handlePath(NSString *path) {
              "GET /cmd?op=tables               列出当前页面所有表格（索引/类名/行数）\n"
              "GET /cmd?op=cells&t=0&max=120    直读第 t 个表格的全部行文本（不滚动）\n"
              "GET /cmd?op=select&x=96&y=228    选中列表某行（走 delegate，专治非 UIControl 的行）\n"
-             "GET /cmd?op=back                返回上一页\n",
+             "GET /cmd?op=back                返回上一页\n"
+             "GET /cmd?op=tab&name=自选         按名字切底部 tab（也可 tab&i=1）\n"
+             "GET /cmd?op=dismiss             关掉弹出来的页面\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -2716,6 +2817,16 @@ static NSData *handlePath(NSString *path) {
             return cmdSelect(sx, sy);
         }
         if ([op isEqualToString:@"back"]) return cmdBack();
+        if ([op isEqualToString:@"tab"]) {
+            int ti = -1;
+            for (NSString *kv in [query componentsSeparatedByString:@"&"]) {
+                NSArray *parts = [kv componentsSeparatedByString:@"="];
+                if (parts.count != 2) continue;
+                if ([parts[0] isEqualToString:@"i"]) ti = [parts[1] intValue];
+            }
+            return cmdTab(tabName, ti);
+        }
+        if ([op isEqualToString:@"dismiss"]) return cmdDismiss();
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab / tap / tables / cells" });
     }
 
@@ -2928,7 +3039,7 @@ static void installHooks(void) {
     gInstalled = YES;
     ensureDir();
     gLock = [[NSLock alloc] init];
-    wlog(LOG_MET, @"\n=========== WindDump v75 启动 pid=%d ===========", getpid());
+    wlog(LOG_MET, @"\n=========== WindDump v76 启动 pid=%d ===========", getpid());
 
     Class mgr  = objc_getClass("SpeedRequestManage");
     Class sky  = objc_getClass("SQSkyClient");
@@ -3284,9 +3395,9 @@ static void installHooks(void) {
             }
         } @catch (NSException *e) {}
     }];
-    wlog(LOG_MET, @"v75 select+back tables+cells /curve 每次重读 + time 为读取时刻");
+    wlog(LOG_MET, @"v76 tab+dismiss select+back tables+cells /curve 每次重读 + time 为读取时刻");
 
-    wlog(LOG_MET, @"v75 装配完成：12 hook + HTTP:%d", HTTP_PORT);
+    wlog(LOG_MET, @"v76 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
 __attribute__((constructor))
