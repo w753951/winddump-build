@@ -2703,6 +2703,41 @@ static BOOL refreshCurveNow(void) {
     return ok;
 }
 
+
+/* ===== v77 probe: dump class ivars/methods ===== */
+static NSData *cmdDumpClass(NSString *name) {
+    Class cls = name.length ? objc_getClass(name.UTF8String) : Nil;
+    if (!cls) return jsonResponse(@{ @"code": @(-404), @"msg": @"class not found", @"name": name ?: @"" });
+    NSMutableArray *ivars = [NSMutableArray array];
+    unsigned int ivn = 0;
+    Ivar *ivs = class_copyIvarList(cls, &ivn);
+    for (unsigned int i = 0; i < ivn; i++) {
+        const char *n = ivar_getName(ivs[i]);
+        const char *t = ivar_getTypeEncoding(ivs[i]);
+        [ivars addObject:[NSString stringWithFormat:@"%s %s", n ?: "", t ?: ""]];
+    }
+    if (ivs) free(ivs);
+    NSMutableArray *methods = [NSMutableArray array];
+    unsigned int mn = 0;
+    Method *ms = class_copyMethodList(cls, &mn);
+    for (unsigned int i = 0; i < mn; i++) {
+        [methods addObject:[NSString stringWithFormat:@"%s  [%s]", sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i]) ?: ""]];
+    }
+    if (ms) free(ms);
+    NSMutableArray *cms = [NSMutableArray array];
+    Class meta = object_getClass((id)cls);
+    unsigned int cmn = 0;
+    Method *cmsArr = class_copyMethodList(meta, &cmn);
+    for (unsigned int i = 0; i < cmn; i++) {
+        [cms addObject:[NSString stringWithFormat:@"%s  [%s]", sel_getName(method_getName(cmsArr[i])), method_getTypeEncoding(cmsArr[i]) ?: ""]];
+    }
+    if (cmsArr) free(cmsArr);
+    Class sup = class_getSuperclass(cls);
+    return jsonResponse(@{ @"code": @0, @"name": name,
+        @"super": sup ? NSStringFromClass(sup) : @"",
+        @"ivars": ivars, @"methods": methods, @"classMethods": cms });
+}
+
 static NSData *handlePath(NSString *path) {
     NSString *p = path;
     NSRange qr = [path rangeOfString:@"?"];
@@ -2732,7 +2767,8 @@ static NSData *handlePath(NSString *path) {
              "GET /cmd?op=select&x=96&y=228    选中列表某行（走 delegate，专治非 UIControl 的行）\n"
              "GET /cmd?op=back                返回上一页\n"
              "GET /cmd?op=tab&name=自选         按名字切底部 tab（也可 tab&i=1）\n"
-             "GET /cmd?op=dismiss             关掉弹出来的页面\n",
+             "GET /cmd?op=dismiss             关掉弹出来的页面\n"
+             "GET /cmd?op=dumpclass&name=类名     运行期类 ivar/method 列表\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -2827,6 +2863,7 @@ static NSData *handlePath(NSString *path) {
             return cmdTab(tabName, ti);
         }
         if ([op isEqualToString:@"dismiss"]) return cmdDismiss();
+        if ([op isEqualToString:@"dumpclass"]) return cmdDumpClass(tabName);
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab / tap / tables / cells" });
     }
 
