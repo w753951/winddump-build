@@ -2738,6 +2738,73 @@ static NSData *cmdDumpClass(NSString *name) {
         @"ivars": ivars, @"methods": methods, @"classMethods": cms });
 }
 
+
+/* ===== v78 probe: dump live view ivars ===== */
+static NSString *safeDesc(id obj) {
+    if (!obj) return @"<nil>";
+    @try {
+        if ([obj isKindOfClass:[NSArray class]]) {
+            NSArray *a = (NSArray *)obj;
+            NSMutableArray *parts = [NSMutableArray array];
+            NSUInteger n = MIN((NSUInteger)8, a.count);
+            for (NSUInteger i = 0; i < n; i++) {
+                NSString *d = [a[i] description] ?: @"";
+                if (d.length > 300) d = [[d substringToIndex:300] stringByAppendingString:@"…"];
+                [parts addObject:d];
+            }
+            return [NSString stringWithFormat:@"NSArray(%lu) [%@]", (unsigned long)a.count, [parts componentsJoinedByString:@" | "]];
+        }
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *d = (NSDictionary *)obj;
+            NSMutableArray *parts = [NSMutableArray array];
+            NSUInteger n = 0;
+            for (id k in d) {
+                NSString *one = [NSString stringWithFormat:@"%@=%@", k, [d[k] description] ?: @""];
+                if (one.length > 300) one = [[one substringToIndex:300] stringByAppendingString:@"…"];
+                [parts addObject:one];
+                if (++n >= 8) break;
+            }
+            return [NSString stringWithFormat:@"NSDictionary(%lu) [%@]", (unsigned long)d.count, [parts componentsJoinedByString:@" | "]];
+        }
+        NSString *d = [obj description] ?: @"";
+        if (d.length > 800) d = [[d substringToIndex:800] stringByAppendingString:@"…"];
+        return d;
+    } @catch (NSException *e) { return @"<desc-exception>"; }
+}
+
+static NSData *cmdDumpView(NSString *name) {
+    NSMutableArray *instances = [NSMutableArray array];
+    __block void (^scan)(UIView *) = nil;
+    scan = ^(UIView *v) {
+        if (!v) return;
+        if (!name.length || [NSStringFromClass([v class]) isEqualToString:name]) {
+            NSMutableDictionary *ivmap = [NSMutableDictionary dictionary];
+            unsigned int ivn = 0;
+            Ivar *ivs = class_copyIvarList([v class], &ivn);
+            for (unsigned int i = 0; i < ivn; i++) {
+                const char *ivName = ivar_getName(ivs[i]);
+                const char *ivType = ivar_getTypeEncoding(ivs[i]);
+                if (!ivName || !ivType || ivType[0] != '@') continue;
+                @try {
+                    id val = object_getIvar(v, ivs[i]);
+                    ivmap[[NSString stringWithUTF8String:ivName]] = @{
+                        @"class": val ? [NSString stringWithUTF8String:object_getClassName(val)] : @"",
+                        @"desc": safeDesc(val)
+                    };
+                } @catch (NSException *e) {}
+            }
+            if (ivs) free(ivs);
+            [instances addObject:@{ @"addr": [NSString stringWithFormat:@"%p", v], @"ivars": ivmap }];
+        }
+        for (UIView *s in v.subviews) scan(s);
+    };
+    runOnMain(^{
+        UIWindow *key = keyWindowNow();
+        if (key) scan(key);
+    });
+    return jsonResponse(@{ @"code": @0, @"name": name ?: @"", @"count": @(instances.count), @"instances": instances });
+}
+
 static NSData *handlePath(NSString *path) {
     NSString *p = path;
     NSRange qr = [path rangeOfString:@"?"];
@@ -2769,6 +2836,7 @@ static NSData *handlePath(NSString *path) {
              "GET /cmd?op=tab&name=自选         按名字切底部 tab（也可 tab&i=1）\n"
              "GET /cmd?op=dismiss             关掉弹出来的页面\n"
              "GET /cmd?op=dumpclass&name=类名     运行期类 ivar/method 列表\n",
+             "GET /cmd?op=dumpview&name=类名      列出当前类实例的 ivar 值\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -2864,6 +2932,7 @@ static NSData *handlePath(NSString *path) {
         }
         if ([op isEqualToString:@"dismiss"]) return cmdDismiss();
         if ([op isEqualToString:@"dumpclass"]) return cmdDumpClass(tabName);
+        if ([op isEqualToString:@"dumpview"]) return cmdDumpView(tabName);
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab / tap / tables / cells" });
     }
 
