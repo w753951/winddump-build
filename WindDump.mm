@@ -2805,6 +2805,80 @@ static NSData *cmdDumpView(NSString *name) {
     return jsonResponse(@{ @"code": @0, @"name": name ?: @"", @"count": @(instances.count), @"instances": instances });
 }
 
+
+/* ===== v79: suppress new-version / upgrade prompt ===== */
+static BOOL tpHasUpgradeText(NSString *s) {
+    if (!s || ![s isKindOfClass:[NSString class]] || s.length == 0) return NO;
+    NSString *l = [s lowercaseString];
+    return [l rangeOfString:@"升级"].location != NSNotFound ||
+           [l rangeOfString:@"更新"].location != NSNotFound ||
+           [l rangeOfString:@"新版本"].location != NSNotFound ||
+           [l rangeOfString:@"版本过低"].location != NSNotFound ||
+           [l rangeOfString:@"upgrade"].location != NSNotFound ||
+           [l rangeOfString:@"update"].location != NSNotFound;
+}
+static BOOL tpIsUpdateViewClass(NSString *cn) {
+    NSString *l = [cn lowercaseString];
+    return [l rangeOfString:@"newversion"].location != NSNotFound ||
+           [l rangeOfString:@"upgrade"].location != NSNotFound ||
+           [l rangeOfString:@"versionalert"].location != NSNotFound ||
+           [l rangeOfString:@"updatealert"].location != NSNotFound;
+}
+static NSString *tpVCText(UIViewController *vc) {
+    NSMutableString *t = [NSMutableString string];
+    for (NSString *k in @[@"title", @"message", @"alertTitle", @"alertMessage"]) {
+        @try { id v = [vc valueForKey:k]; if ([v isKindOfClass:[NSString class]]) [t appendFormat:@" %@", v]; } @catch (NSException *e) {}
+    }
+    return t;
+}
+static void suppressUpdatePromptNow(void) {
+    NSMutableArray *hideViews = [NSMutableArray array];
+    NSMutableArray *dismissVCs = [NSMutableArray array];
+    @try {
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+            int guard = 0;
+            while (stack.count && guard++ < 6000) {
+                UIView *v = [stack lastObject];
+                [stack removeLastObject];
+                NSString *cn = NSStringFromClass([v class]) ?: @"";
+                if (tpIsUpdateViewClass(cn)) [hideViews addObject:v];
+                for (UIView *s in v.subviews) [stack addObject:s];
+            }
+            UIViewController *root = w.rootViewController;
+            UIViewController *vc = root;
+            int vg = 0;
+            while (vc && vg++ < 20) {
+                UIViewController *p = vc.presentedViewController;
+                if (!p) break;
+                NSString *cn = NSStringFromClass([p class]) ?: @"";
+                if (tpIsUpdateViewClass(cn) || tpHasUpgradeText(tpVCText(p))) [dismissVCs addObject:p];
+                vc = p;
+            }
+        }
+    } @catch (NSException *e) {}
+    for (UIView *v in hideViews) {
+        wlog(LOG_MET, @"[UPDATE-SUPPRESS] hide %@ addr=%p super=%@", NSStringFromClass([v class]), v,
+             v.superview ? NSStringFromClass([v.superview class]) : @"nil");
+        @try { v.hidden = YES; v.userInteractionEnabled = NO; [v removeFromSuperview]; } @catch (NSException *e) {}
+    }
+    for (UIViewController *vc in dismissVCs) {
+        wlog(LOG_MET, @"[UPDATE-SUPPRESS] dismiss %@ text=%@", NSStringFromClass([vc class]), tpVCText(vc));
+        @try { [vc dismissViewControllerAnimated:NO completion:nil]; } @catch (NSException *e) {}
+    }
+}
+static NSTimer *gUpdateSuppressTimer = nil;
+static void startUpdateSuppression(void) {
+    if (gUpdateSuppressTimer) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gUpdateSuppressTimer) return;
+        suppressUpdatePromptNow();
+        gUpdateSuppressTimer = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) {
+            suppressUpdatePromptNow();
+        }];
+    });
+}
+
 static NSData *handlePath(NSString *path) {
     NSString *p = path;
     NSRange qr = [path rangeOfString:@"?"];
@@ -2837,6 +2911,7 @@ static NSData *handlePath(NSString *path) {
              "GET /cmd?op=dismiss             关掉弹出来的页面\n"
              "GET /cmd?op=dumpclass&name=类名     运行期类 ivar/method 列表\n",
              "GET /cmd?op=dumpview&name=类名      列出当前类实例的 ivar 值\n",
+             "GET /cmd?op=hideupdate           立即关闭升级提示\n",
             ip, HTTP_PORT];
         return [help dataUsingEncoding:NSUTF8StringEncoding];
     }
@@ -2933,6 +3008,7 @@ static NSData *handlePath(NSString *path) {
         if ([op isEqualToString:@"dismiss"]) return cmdDismiss();
         if ([op isEqualToString:@"dumpclass"]) return cmdDumpClass(tabName);
         if ([op isEqualToString:@"dumpview"]) return cmdDumpView(tabName);
+        if ([op isEqualToString:@"hideupdate"]) { runOnMain(^{ suppressUpdatePromptNow(); }); return jsonResponse(@{ @"code": @0, @"done": @YES }); }
         return jsonResponse(@{ @"code": @(-9), @"msg": @"未知 op，支持 refresh_industry / switch_tab / tap / tables / cells" });
     }
 
@@ -3503,6 +3579,7 @@ static void installHooks(void) {
     }];
     wlog(LOG_MET, @"v76 tab+dismiss select+back tables+cells /curve 每次重读 + time 为读取时刻");
 
+    startUpdateSuppression();
     wlog(LOG_MET, @"v76 装配完成：12 hook + HTTP:%d", HTTP_PORT);
 }
 
